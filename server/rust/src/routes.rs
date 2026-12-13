@@ -5515,6 +5515,76 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
     res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
+fn extract_migrate_zip_entries(zip_bytes: &[u8], max_bytes: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
+    const SAVE_FOLDER_ZIP_MAX_ENTRIES: usize = 100_000;
+    let re = hex_re();
+    let mut reader = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|_| "Invalid or corrupted zip file".to_string())?;
+    if reader.len() > SAVE_FOLDER_ZIP_MAX_ENTRIES {
+        return Err("Zip archive exceeds maximum entry count".to_string());
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_uncompressed = 0u64;
+    let cap = if max_bytes > 0 { max_bytes } else { 512 * 1024 * 1024 };
+    let mut err_msg: Option<String> = None;
+    for i in 0..reader.len() {
+        let file = match reader.by_index(i) {
+            Ok(f) => f,
+            Err(_) => {
+                err_msg = Some("Invalid or corrupted zip file".to_string());
+                break;
+            }
+        };
+        let basename = match file.name() {
+            Ok(name) => name.rsplit('/').next().unwrap_or(name.as_ref()).to_string(),
+            Err(_) => {
+                err_msg = Some("Invalid or corrupted zip file".to_string());
+                break;
+            }
+        };
+        if !re.is_match(&basename) {
+            continue;
+        }
+        let remaining = cap.saturating_sub(total_uncompressed);
+        if file.size() > remaining {
+            err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
+            break;
+        }
+        let mut buffer = Vec::new();
+        if file.take(remaining.saturating_add(1)).read_to_end(&mut buffer).is_err() {
+            err_msg = Some("Invalid zip entry size".to_string());
+            break;
+        }
+        let actual_len = buffer.len() as u64;
+        if actual_len > remaining {
+            err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
+            break;
+        }
+        match total_uncompressed.checked_add(actual_len) {
+            Some(next) if next <= cap => total_uncompressed = next,
+            _ => {
+                err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
+                break;
+            }
+        }
+        if buffer.is_empty() {
+            continue;
+        }
+        let Some(key) = httpx::hex_to_string(&basename) else { continue };
+        if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
+            continue;
+        }
+        entries.push((key, buffer));
+    }
+    if let Some(msg) = err_msg {
+        Err(msg)
+    } else if entries.is_empty() {
+        Err("No compatible hex files found in zip".to_string())
+    } else {
+        Ok(entries)
+    }
+}
+
 async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
@@ -5546,74 +5616,9 @@ async fn migrate_upload_route(State(state): State<Arc<AppState>>, headers: Heade
     };
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
-        const SAVE_FOLDER_ZIP_MAX_ENTRIES: usize = 100_000;
         let _guard = session_guard;
         let _flag = import_flag;
-        let re = hex_re();
-        let result = match zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)) {
-            Ok(mut reader) => {
-                if reader.len() > SAVE_FOLDER_ZIP_MAX_ENTRIES {
-                    Err("Zip archive exceeds maximum entry count".to_string())
-                } else {
-                    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-                    let mut total_uncompressed = 0u64;
-                    let cap = if max_bytes > 0 { max_bytes } else { 512 * 1024 * 1024 };
-                    let mut err_msg: Option<String> = None;
-                    for i in 0..reader.len() {
-                        let file = match reader.by_index(i) {
-                            Ok(f) => f,
-                            Err(_) => {
-                                err_msg = Some("Invalid or corrupted zip file".to_string());
-                                break;
-                            }
-                        };
-                        let name = file.name().to_owned();
-                        let basename = name.rsplit('/').next().unwrap_or(&name).to_string();
-                        if !re.is_match(&basename) {
-                            continue;
-                        }
-                        let remaining = cap.saturating_sub(total_uncompressed);
-                        if file.size() > remaining {
-                            err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
-                            break;
-                        }
-                        let mut buffer = Vec::new();
-                        if file.take(remaining.saturating_add(1)).read_to_end(&mut buffer).is_err() {
-                            err_msg = Some("Invalid zip entry size".to_string());
-                            break;
-                        }
-                        let actual_len = buffer.len() as u64;
-                        if actual_len > remaining {
-                            err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
-                            break;
-                        }
-                        match total_uncompressed.checked_add(actual_len) {
-                            Some(next) if next <= cap => total_uncompressed = next,
-                            _ => {
-                                err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
-                                break;
-                            }
-                        }
-                        if buffer.is_empty() {
-                            continue;
-                        }
-                        let Some(key) = httpx::hex_to_string(&basename) else { continue };
-                        if MIGRATE_RESERVED_PREFIXES.iter().any(|prefix| key.starts_with(prefix)) {
-                            continue;
-                        }
-                        entries.push((key, buffer));
-                    }
-                    if let Some(msg) = err_msg {
-                        Err(msg)
-                    } else if entries.is_empty() {
-                        Err("No compatible hex files found in zip".to_string())
-                    } else {
-                        Ok(entries)
-                    }
-                }
-            }
-            Err(_) => Err("Invalid or corrupted zip file".to_string()),
-        };
+        let result = extract_migrate_zip_entries(&zip_bytes, max_bytes);
         let result = match result {
             Ok(entries) => import_hex_entries(&state2, &entries).map_err(|message| (StatusCode::BAD_REQUEST, message)),
             Err(message) => {
@@ -7065,6 +7070,64 @@ mod tests {
         assert_eq!(
             lan_urls_for(16177, true, Some("0.0.0.0".parse().unwrap()), &ifaces),
             vec!["https://192.168.1.42:16177"]
+        );
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], zip::CompressionMethod)]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for &(name, data, method) in entries {
+            let options = zip::write::SimpleFileOptions::default().compression_method(method);
+            writer.start_file(name, options).expect("start zip entry");
+            writer.write_all(data).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    #[test]
+    fn extract_migrate_zip_reads_deflated_and_stored_hex_entries() {
+        let db_name = format!("save/{}", httpx::string_to_hex("database/database.bin"));
+        let asset_name = httpx::string_to_hex("assets/a.png");
+        let reserved_name = httpx::string_to_hex("config/boot-backup-reminder");
+        let empty_name = httpx::string_to_hex("assets/empty.bin");
+        let zip_bytes = build_test_zip(&[
+            (&db_name, b"db-payload", zip::CompressionMethod::Deflated),
+            (&asset_name, b"png-bytes", zip::CompressionMethod::Stored),
+            ("README.txt", b"ignored", zip::CompressionMethod::Deflated),
+            (&reserved_name, b"secret-cfg", zip::CompressionMethod::Deflated),
+            (&empty_name, b"", zip::CompressionMethod::Stored),
+        ]);
+
+        let entries = extract_migrate_zip_entries(&zip_bytes, 1024 * 1024).expect("extract zip");
+        assert_eq!(
+            entries,
+            vec![
+                ("database/database.bin".to_string(), b"db-payload".to_vec()),
+                ("assets/a.png".to_string(), b"png-bytes".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_migrate_zip_rejects_oversized_decompressed_payload() {
+        let db_name = httpx::string_to_hex("database/database.bin");
+        let payload = vec![b'A'; 256];
+        let zip_bytes = build_test_zip(&[(&db_name, &payload, zip::CompressionMethod::Deflated)]);
+
+        let err = extract_migrate_zip_entries(&zip_bytes, 64).expect_err("must reject oversized");
+        assert_eq!(err, "Decompressed zip exceeds max allowed size");
+    }
+
+    #[test]
+    fn extract_migrate_zip_rejects_corrupt_and_non_hex_archives() {
+        assert_eq!(
+            extract_migrate_zip_entries(b"not a zip", 1024).expect_err("must reject corrupt zip"),
+            "Invalid or corrupted zip file"
+        );
+
+        let zip_bytes = build_test_zip(&[("notes.txt", b"hello", zip::CompressionMethod::Stored)]);
+        assert_eq!(
+            extract_migrate_zip_entries(&zip_bytes, 1024).expect_err("must reject empty hex set"),
+            "No compatible hex files found in zip"
         );
     }
 }
