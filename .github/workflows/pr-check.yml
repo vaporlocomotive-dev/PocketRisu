@@ -65,6 +65,7 @@ jobs:
         run: |
           node scripts/portable/gen-server-deps.cjs . /tmp/server-deps-check
           diff -u --strip-trailing-cr /tmp/server-deps-check/package.json scripts/portable/server-deps/package.json
+          diff -u --strip-trailing-cr /tmp/server-deps-check/pnpm-workspace.yaml scripts/portable/server-deps/pnpm-workspace.yaml
           LOCK_CHECK_DIR="${RUNNER_TEMP:-/tmp}/server-deps-lock-check"
           rm -rf "$LOCK_CHECK_DIR"
           mkdir -p "$LOCK_CHECK_DIR"
@@ -121,6 +122,7 @@ jobs:
           done
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
+
 
       - name: Run svelte-check
         run: pnpm check
