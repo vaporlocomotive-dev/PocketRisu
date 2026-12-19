@@ -5515,6 +5515,12 @@ async fn migrate_execute_route(State(state): State<Arc<AppState>>, headers: Head
     res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
+fn read_bounded_zip_entry(reader: impl std::io::Read, remaining: u64) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    reader.take(remaining.saturating_add(1)).read_to_end(&mut buffer)?;
+    Ok(buffer)
+}
+
 fn extract_migrate_zip_entries(zip_bytes: &[u8], max_bytes: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
     const SAVE_FOLDER_ZIP_MAX_ENTRIES: usize = 100_000;
     let re = hex_re();
@@ -5550,11 +5556,10 @@ fn extract_migrate_zip_entries(zip_bytes: &[u8], max_bytes: u64) -> Result<Vec<(
             err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
             break;
         }
-        let mut buffer = Vec::new();
-        if file.take(remaining.saturating_add(1)).read_to_end(&mut buffer).is_err() {
+        let Ok(buffer) = read_bounded_zip_entry(file, remaining) else {
             err_msg = Some("Invalid zip entry size".to_string());
             break;
-        }
+        };
         let actual_len = buffer.len() as u64;
         if actual_len > remaining {
             err_msg = Some("Decompressed zip exceeds max allowed size".to_string());
@@ -7115,6 +7120,40 @@ mod tests {
 
         let err = extract_migrate_zip_entries(&zip_bytes, 64).expect_err("must reject oversized");
         assert_eq!(err, "Decompressed zip exceeds max allowed size");
+    }
+
+    #[test]
+    fn extract_migrate_zip_bounds_read_to_remaining_plus_one() {
+        let first_name = httpx::string_to_hex("assets/first.bin");
+        let bomb_name = httpx::string_to_hex("database/database.bin");
+        let first_payload = vec![b'X'; 48];
+        let bomb_payload = vec![0u8; 4 * 1024 * 1024];
+        let zip_bytes = build_test_zip(&[
+            (&first_name, &first_payload, zip::CompressionMethod::Stored),
+            (&bomb_name, &bomb_payload, zip::CompressionMethod::Deflated),
+        ]);
+
+        // Verify the bounded reader stops at remaining + 1 bytes instead of inflating the full entry.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).expect("open zip");
+        let bomb_file = archive.by_index(1).expect("open bomb entry");
+        let remaining = 64u64 - first_payload.len() as u64;
+        let bounded = read_bounded_zip_entry(bomb_file, remaining).expect("bounded read");
+        assert_eq!(bounded.len(), (remaining + 1) as usize);
+        assert!(
+            bounded.capacity() < 4096,
+            "bounded buffer over-allocated: {}",
+            bounded.capacity()
+        );
+
+        // Verify cumulative cap enforcement rejects the oversized second entry cleanly.
+        let err = extract_migrate_zip_entries(&zip_bytes, 64).expect_err("must reject zip bomb");
+        assert_eq!(err, "Decompressed zip exceeds max allowed size");
+
+        // Verify exact-cap total is still accepted.
+        let exact_zip = build_test_zip(&[(&first_name, &first_payload, zip::CompressionMethod::Deflated)]);
+        let entries = extract_migrate_zip_entries(&exact_zip, first_payload.len() as u64)
+            .expect("exact cap must succeed");
+        assert_eq!(entries, vec![("assets/first.bin".to_string(), first_payload)]);
     }
 
     #[test]
