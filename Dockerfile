@@ -9,11 +9,6 @@ ENV PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
 COPY --from=ghcr.io/pnpm/pnpm:12.29.0 /opt/pnpm /opt/pnpm
 RUN for bin in pnpm pn pnpx pnx; do ln -s "/opt/pnpm/$bin" "/usr/local/bin/$bin"; done
 
-# Copy dependency-related files
-COPY package.json .
-COPY pnpm-lock.yaml .
-COPY pnpm-workspace.yaml .
-
 # ------------------------------------------------------------------------------------------
 
 FROM pnpm-base AS build-tools
@@ -29,7 +24,7 @@ FROM build-tools AS deps
 # scripts/portable/server-deps/; regenerating verifies the committed list
 # still matches what the server actually requires, and the frozen install
 # keeps transitive versions reproducible.
-COPY package.json pnpm-lock.yaml .npmrc ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY server/node ./server/node
 COPY scripts/portable ./scripts/portable
 COPY scripts/updater.cjs ./scripts/updater.cjs
@@ -43,7 +38,7 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store cd server-deps && pnpm install
 # ------------------------------------------------------------------------------------------
 
 FROM build-tools AS builder
-COPY package.json pnpm-lock.yaml .npmrc ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches ./patches
 # Install including dev deps before copying source so edits don't bust node_modules cache
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
