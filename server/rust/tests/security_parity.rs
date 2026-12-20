@@ -1127,10 +1127,11 @@ fn wave3_risusave_inlay_bounds_and_ws_frame_limits() {
         .expect("write ok inlay");
     let (_, version) = pocketrisu_server::inlay::ensure_inlay_thumb(save.path(), "ok1", 320)
         .expect("valid thumbnail should succeed");
-    let thumb_path = pocketrisu_server::inlay::inlay_thumb_path(save.path(), "ok1", &version).unwrap();
+    assert!(!version.is_empty(), "thumbnail version should be non-empty");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let thumb_path = pocketrisu_server::inlay::inlay_thumb_path(save.path(), "ok1", &version).unwrap();
         let mode = fs::metadata(&thumb_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "cached thumbnail must be 0600, got {mode:o}");
         fs::remove_file(&thumb_path).unwrap();
@@ -1283,7 +1284,9 @@ fn proxy_rejects_crlf_and_invalid_risu_header_entries() {
 fn backup_server_restore_rejects_symlink_and_truncated_import_fails_closed() {
     use std::os::unix::fs::symlink;
 
-    std::env::set_var("POCKETRISU_ALLOWED_BACKUP_ROOTS", std::env::temp_dir());
+    let outside_dir = TempDir::new("outside-sym");
+    let backups_tmp = TempDir::new("backups-sym");
+    std::env::set_var("POCKETRISU_ALLOWED_BACKUP_ROOTS", backups_tmp.path());
     let server = Server::start("backup-sym-trunc", Some("parity-pass"));
     let token = login(&server, "parity-pass", "10.99.2.1")
         .json()["token"]
@@ -1292,8 +1295,6 @@ fn backup_server_restore_rejects_symlink_and_truncated_import_fails_closed() {
         .to_string();
     let cookie = session_cookie(&server, &token);
 
-    let outside_dir = TempDir::new("outside-sym");
-    let backups_tmp = TempDir::new("backups-sym");
     let set_path = server.request(
         "PUT",
         "/api/backup/server/path",
