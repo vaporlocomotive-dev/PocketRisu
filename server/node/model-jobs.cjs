@@ -42,10 +42,14 @@ const MAX_PENDING_SENDS = 1000;
 const TERMINAL_STATUSES = ['done', 'failed', 'aborted'];
 
 function normalizeTimeoutMs(timeoutMs) {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    const parsed = Math.floor(Number(timeoutMs));
+    if (!Number.isFinite(parsed) || parsed < 1) {
         return MODEL_JOB_DEFAULT_TIMEOUT_MS;
     }
-    return Math.min(MODEL_JOB_MAX_TIMEOUT_MS, Math.max(1, Math.floor(timeoutMs)));
+    if (parsed > MODEL_JOB_MAX_TIMEOUT_MS) {
+        return MODEL_JOB_MAX_TIMEOUT_MS;
+    }
+    return parsed;
 }
 
 // Shared strip-list from utils.cjs normalizeForwardHeaders (risu-auth and
@@ -447,12 +451,18 @@ function createModelJobs(opts = {}) {
         ws.on('error', (err) => { writeError = writeError || err; });
         const deadlineController = new AbortController();
         let timedOut = false;
+        const parsedDeadlineMs = Math.floor(Number(arg.timeoutMs));
+        const deadlineMs = (
+            Number.isFinite(parsedDeadlineMs)
+            && parsedDeadlineMs >= 1
+            && parsedDeadlineMs <= MODEL_JOB_MAX_TIMEOUT_MS
+        ) ? parsedDeadlineMs : MODEL_JOB_DEFAULT_TIMEOUT_MS;
         const deadlineTimer = setTimeout(() => {
             timedOut = true;
-            const timeoutErr = new Error(`Model job timed out after ${arg.timeoutMs}ms`);
+            const timeoutErr = new Error(`Model job timed out after ${deadlineMs}ms`);
             timeoutErr.name = 'TimeoutError';
             deadlineController.abort(timeoutErr);
-        }, arg.timeoutMs);
+        }, deadlineMs);
         deadlineTimer.unref?.();
         const combinedSignal = AbortSignal.any([job.controller.signal, deadlineController.signal]);
         let error = null;
