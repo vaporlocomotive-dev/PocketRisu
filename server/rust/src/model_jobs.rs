@@ -1805,24 +1805,22 @@ mod tests {
 
         open_schema_conn(&conn);
 
-        let mut stmt = conn
-            .prepare("SELECT character_id, model, model_label, target_origin, input_tokens, output_tokens, max_context, decoupled_streaming, escape_output FROM model_jobs WHERE id = 'old-1'")
-            .unwrap();
-        let row: (Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<i64>, i64, i64) = stmt
-            .query_row([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            })
-            .unwrap();
-        assert_eq!(row, (None, None, None, None, None, None, None, 0, 0));
+        conn.query_row(
+            "SELECT character_id, model, model_label, target_origin, input_tokens, output_tokens, max_context, decoupled_streaming, escape_output FROM model_jobs WHERE id = 'old-1'",
+            [],
+            |r| {
+                assert!(r.get::<_, Option<String>>(0)?.is_none());
+                assert!(r.get::<_, Option<String>>(1)?.is_none());
+                assert!(r.get::<_, Option<String>>(2)?.is_none());
+                assert!(r.get::<_, Option<String>>(3)?.is_none());
+                assert!(r.get::<_, Option<i64>>(4)?.is_none());
+                assert!(r.get::<_, Option<i64>>(5)?.is_none());
+                assert!(r.get::<_, Option<i64>>(6)?.is_none());
+                assert_eq!(r.get::<_, i64>(7)?, 0);
+                assert_eq!(r.get::<_, i64>(8)?, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }
