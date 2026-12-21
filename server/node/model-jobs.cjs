@@ -471,7 +471,7 @@ function createModelJobs(opts = {}) {
                 method: arg.method,
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,
-                timeoutMs: arg.timeoutMs,
+                timeoutMs: deadlineMs,
                 signal: combinedSignal,
                 allowPrivateOrigins: arg.allowPrivateOrigins,
                 excludeLoopbackPorts: arg.excludeLoopbackPorts,
@@ -503,7 +503,7 @@ function createModelJobs(opts = {}) {
             }
             if (writeError) throw writeError;
             if (timedOut) {
-                throw new Error(`Model job timed out after ${arg.timeoutMs}ms`);
+                throw new Error(`Model job timed out after ${deadlineMs}ms`);
             }
             if (job.controller.signal.aborted) {
                 const abortError = new Error('Model job aborted');
@@ -527,7 +527,7 @@ function createModelJobs(opts = {}) {
             } else {
                 status = 'failed';
                 message = timedOut
-                    ? `Model job timed out after ${arg.timeoutMs}ms`
+                    ? `Model job timed out after ${deadlineMs}ms`
                     : String(error?.message || error);
             }
             stmtFinalize.run(status, message, Date.now(), job.bytesWritten, job.id);
