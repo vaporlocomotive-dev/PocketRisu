@@ -1,11 +1,20 @@
 import { describe, it, expect } from 'vitest'
-import { buildGridSections, type ManagerEntry } from './characterManager'
+import {
+    buildGridSections,
+    buildManagerEntries,
+    computeLocalLastActivity,
+    matchesFilter,
+    matchesInactivePreset,
+    partitionBulkDeactivateTargets,
+    sortEntries,
+    type ManagerEntry,
+} from './characterManager'
 import type { OrderEntry } from './characterOrder'
 
 function entry(chaId: string, extra: Partial<ManagerEntry> = {}): ManagerEntry {
     return {
-        chaId, index: 0, name: chaId, image: '', chatCount: 0, lastInteraction: 0, creationDate: 0,
-        archived: false, hidden: false, trashed: false, ...extra,
+        chaId, index: 0, name: chaId, image: '', chatCount: 0, lastInteraction: 0, lastActivity: 0, creationDate: 0,
+        estimatedBytes: 0, archived: false, hidden: false, pinned: false, trashed: false, ...extra,
     }
 }
 
@@ -70,5 +79,86 @@ describe('buildGridSections', () => {
         const entries = entryMap(entry('a'), entry('b'), entry('c'), entry('d'))
         const keys = buildGridSections(order, entries, all, true).map((s) => s.key)
         expect(new Set(keys).size).toBe(keys.length)
+    })
+})
+
+describe('inactive cleanup helpers (issue #138)', () => {
+    const DAY = 86_400_000
+    const NOW = 1_800_000_000_000
+
+    it('computeLocalLastActivity takes max of lastInteraction, chat lastDate, and message time', () => {
+        expect(computeLocalLastActivity({
+            lastInteraction: 100,
+            chats: [
+                { lastDate: 200, message: [{ time: -5 }, { time: Number.NaN }, { time: 300 }] } as any,
+                { lastDate: 250, _placeholder: true } as any,
+            ],
+        })).toBe(300)
+        expect(computeLocalLastActivity({ lastInteraction: -1, chats: [] })).toBe(0)
+    })
+
+    it('buildManagerEntries merges server stats, pin state, and local fallbacks', () => {
+        const db: any = {
+            characters: [{
+                chaId: 'c1', name: 'One', image: '', lastInteraction: 100, chats: [{ lastDate: 200, message: [{ data: 'hello', time: 150 }] }],
+            }],
+            nodeOnlyArchivedCharacters: [{ chaId: 'a1', name: 'Old', image: '', lastInteraction: 50, bytes: 42, chatCount: 1 }],
+            nodeOnlyVaultPinnedChaIds: ['c1'],
+            nodeOnlyHiddenCharacterIds: [],
+        }
+        const stats = new Map([['c1', { totalBytes: 9999, lastActivity: 500 }]])
+        const map = buildManagerEntries(db, stats)
+        expect(map.get('c1')).toMatchObject({ pinned: true, lastActivity: 500, estimatedBytes: 9999 })
+        expect(map.get('a1')).toMatchObject({ archived: true, lastActivity: 50, estimatedBytes: 42 })
+    })
+
+    it('matchesInactivePreset checks exact day boundaries and excludes unknown timestamps by default', () => {
+        const recent = entry('recent', { lastActivity: NOW - 6 * DAY })
+        const exact = entry('exact', { lastActivity: NOW - 7 * DAY })
+        const unknown = entry('unknown', { lastActivity: 0 })
+        const archived = entry('arch', { lastActivity: NOW - 90 * DAY, archived: true })
+        const trashed = entry('trash', { lastActivity: NOW - 90 * DAY, trashed: true })
+
+        expect(matchesInactivePreset(recent, 7, false, NOW)).toBe(false)
+        expect(matchesInactivePreset(exact, 7, false, NOW)).toBe(true)
+        expect(matchesInactivePreset(unknown, 7, false, NOW)).toBe(false)
+        expect(matchesInactivePreset(unknown, 7, true, NOW)).toBe(true)
+        expect(matchesInactivePreset(archived, 7, true, NOW)).toBe(false)
+        expect(matchesInactivePreset(trashed, 7, true, NOW)).toBe(false)
+        expect(matchesInactivePreset(unknown, 0, false, NOW)).toBe(true)
+    })
+
+    it('matchesFilter supports pinned and sortEntries supports size', () => {
+        const a = entry('a', { estimatedBytes: 100, pinned: true })
+        const b = entry('b', { estimatedBytes: 500 })
+        expect(matchesFilter(a, 'pinned')).toBe(true)
+        expect(matchesFilter(b, 'pinned')).toBe(false)
+        expect(sortEntries([a, b], 'size').map((e) => e.chaId)).toEqual(['b', 'a'])
+    })
+
+    it('partitionBulkDeactivateTargets excludes protected entries with exact reasons', () => {
+        const list = [
+            entry('ok'),
+            entry('pin', { pinned: true }),
+            entry('open'),
+            entry('gen'),
+            entry('draft'),
+            entry('arch', { archived: true }),
+            entry('trash', { trashed: true }),
+        ]
+        const { eligible, excluded } = partitionBulkDeactivateTargets(list, {
+            activeChaId: 'open',
+            generatingIds: new Set(['gen']),
+            draftChaIds: new Set(['draft']),
+        })
+        expect(eligible.map((e) => e.chaId)).toEqual(['ok'])
+        expect(excluded.map((x) => [x.entry.chaId, x.reason])).toEqual([
+            ['pin', 'pinned'],
+            ['open', 'active'],
+            ['gen', 'generating'],
+            ['draft', 'draft'],
+            ['arch', 'archived'],
+            ['trash', 'trashed'],
+        ])
     })
 })

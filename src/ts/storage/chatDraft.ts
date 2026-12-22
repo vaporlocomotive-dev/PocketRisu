@@ -157,3 +157,25 @@ export async function sweepOrphanDrafts(validKeys: Set<string>): Promise<void> {
         // best-effort: orphan drafts are harmless until the next sweep
     }
 }
+
+/** Character ids that currently have at least one unsent composer draft. */
+export async function getDraftCharacterIds(): Promise<Set<string>> {
+    await writeChain
+    let keys: Iterable<string>
+    try {
+        keys = await forageStorage.keys(PREFIX)
+    } catch {
+        await ensureIndex()
+        keys = draftKeys!
+    }
+    const ids = new Set<string>()
+    const addKey = (key: string) => {
+        if (!key.startsWith(PREFIX)) return
+        const rest = key.slice(PREFIX.length)
+        const slash = rest.indexOf('/')
+        if (slash > 0) ids.add(rest.slice(0, slash))
+    }
+    for (const key of keys) addKey(key)
+    if (saveTimerKey) addKey(saveTimerKey)
+    return ids
+}

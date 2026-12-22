@@ -1680,11 +1680,13 @@ export class NodeStorage{
      * Archive rows for many characters in one request. Throws only when the
      * request as a whole fails; each character's outcome is in its result.
      */
-    async archiveCharacters(chaIds: string[], arg: { acceptLostChats?: boolean } = {}): Promise<ArchiveBatchResult[]> {
+    async archiveCharacters(chaIds: string[], arg: { acceptLostChats?: boolean; respectGuards?: boolean } = {}): Promise<ArchiveBatchResult[]> {
+        const payload: Record<string, unknown> = { chaIds, acceptLostChats: arg.acceptLostChats === true }
+        if (arg.respectGuards) payload.respectGuards = true
         const da = await this.authFetch('/api/characters/archive-batch', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ chaIds, acceptLostChats: arg.acceptLostChats === true }),
+            body: JSON.stringify(payload),
         })
         const body = await da.json().catch(() => ({})) as { ok?: boolean; results?: ArchiveBatchResult[]; error?: string; code?: string }
         if (da.status < 200 || da.status >= 300 || !Array.isArray(body?.results)) {
