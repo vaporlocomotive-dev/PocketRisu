@@ -3939,11 +3939,22 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
             let card_bytes = json_byte_len_without_key(cha, Some("chats"));
             let total_img = img_bytes.saturating_add(remote_bytes);
             let total_bytes = card_bytes.saturating_add(total_img).saturating_add(chat_bytes);
+            let mut last_activity = crate::chat_store::positive_ts(cha.get("lastInteraction"));
+            for chat in cha.get("chats").and_then(|c| c.as_array()).into_iter().flatten() {
+                last_activity = last_activity.max(crate::chat_store::positive_ts(chat.get("lastDate")));
+                if !state.chat_store.is_initialized() {
+                    for msg in chat.get("message").and_then(|m| m.as_array()).into_iter().flatten() {
+                        last_activity = last_activity.max(crate::chat_store::positive_ts(msg.get("time")));
+                    }
+                }
+            }
+            last_activity = last_activity.max(state.chat_store.latest_activity_of(cha_id));
             characters.push(json!({
                 "chaId": cha_id,
                 "name": cha.get("name").and_then(|v| v.as_str()).unwrap_or(""),
                 "image": cha.get("image").and_then(|v| v.as_str()).unwrap_or(""),
                 "trashed": cha.get("trashTime").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+                "lastActivity": last_activity,
                 "cardBytes": card_bytes,
                 "imgBytes": total_img,
                 "chatBytes": chat_bytes,
@@ -3974,6 +3985,7 @@ async fn db_stats_characters_route(State(state): State<Arc<AppState>>, headers: 
                 "name": stub.name,
                 "image": stub.stub.get("image").and_then(|v| v.as_str()).unwrap_or(""),
                 "trashed": stub.trashed_at.is_some(),
+                "lastActivity": crate::chat_store::positive_ts(stub.stub.get("lastInteraction")),
                 "archived": true,
                 "archiveMissing": meta.is_none() || payload == 0,
                 "cardBytes": card_bytes,
@@ -6180,6 +6192,7 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
         return err_json_with(StatusCode::BAD_REQUEST, &format!("chaIds must be 1-{ARCHIVE_BATCH_MAX} distinct character ids"), json!({ "code": "ARCHIVE_BAD_BATCH" }));
     }
     let accept_lost_chats = body.get("acceptLostChats").and_then(|v| v.as_bool()) == Some(true);
+    let respect_guards = body.get("respectGuards").and_then(|v| v.as_bool()) == Some(true);
     match tokio::spawn(async move {
         let _session_guard = _session_guard;
         let _patch_guard = state.patch_lock.lock().await;
@@ -6197,11 +6210,36 @@ async fn character_archive_batch_route(State(state): State<Arc<AppState>>, heade
             let Some(db) = db_cache_view(&state2) else {
                 return err_json_with(StatusCode::NOT_FOUND, "No database", json!({ "code": "ARCHIVE_NO_DB" }));
             };
+            let pinned_set: HashSet<String> = if respect_guards {
+                db.get("nodeOnlyVaultPinnedChaIds")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
             let mut results = Vec::new();
             for cha_id in &cha_ids {
                 if !is_archivable_cha_id(cha_id) {
                     results.push(json!({ "chaId": cha_id, "ok": false, "error": "Invalid character id", "code": "ARCHIVE_BAD_ID" }));
                     continue;
+                }
+                if respect_guards && pinned_set.contains(cha_id.as_str()) {
+                    results.push(json!({ "chaId": cha_id, "ok": false, "code": "ARCHIVE_PINNED", "error": "Character is pinned" }));
+                    continue;
+                }
+                if respect_guards {
+                    match state2.db.kv_list(&format!("drafts/{cha_id}/")) {
+                        Ok(drafts) if !drafts.is_empty() => {
+                            results.push(json!({ "chaId": cha_id, "ok": false, "code": "ARCHIVE_HAS_DRAFT", "error": "Character has an unsent draft" }));
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            results.push(json!({ "chaId": cha_id, "ok": false, "code": "ARCHIVE_FAILED", "error": format!("Draft check failed: {err}") }));
+                            continue;
+                        }
+                    }
                 }
                 match write_archive_row(&state2, &db, cha_id, accept_lost_chats) {
                     Ok(stub) => results.push(json!({ "chaId": cha_id, "ok": true, "stub": stub })),

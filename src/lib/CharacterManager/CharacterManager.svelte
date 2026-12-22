@@ -4,10 +4,11 @@
     // mounted inline in the characters tab (`inline`, search from the header).
     // See .agent/notes/character-manager-plan.md.
     import { onDestroy } from "svelte";
+    import { get } from "svelte/store";
     import { v4 } from "uuid";
     import {
         ArchiveIcon, ArchiveRestoreIcon, DownloadIcon, EyeIcon, EyeOffIcon, FolderIcon, FolderPlusIcon,
-        PlusIcon, SettingsIcon, SquareArrowOutUpRightIcon, TrashIcon, Undo2Icon, XIcon,
+        PinIcon, PinOffIcon, PlusIcon, SettingsIcon, SquareArrowOutUpRightIcon, TrashIcon, Undo2Icon, XIcon,
     } from "@lucide/svelte";
     import ShSearchInput from "src/lib/UI/GUI/ShSearchInput.svelte";
     import ShButton from "src/lib/UI/GUI/ShButton.svelte";
@@ -28,16 +29,20 @@
     import { addCharacter, changeChar, getCharImage, removeChar } from "src/ts/characters";
     import { exportChar } from "src/ts/characterCards";
     import { activateCharacter, archiveCharacter, archiveCharacters, deleteTrashedCharacter, promptActivateCharacter, restoreTrashedCharacter, trashDeactivatedCharacter, type BulkArchiveOutcome } from "src/ts/characterArchive";
-    import { checkCharOrder } from "src/ts/globalApi.svelte";
+    import { checkCharOrder, forageStorage } from "src/ts/globalApi.svelte";
     import { alertConfirm, alertError, alertInput, alertSelect, notifySuccess } from "src/ts/alert";
     import { findCharacterIndexbyId } from "src/ts/util";
+    import { generatingCharacterIds } from "src/ts/process/generationState";
+    import { getDraftCharacterIds } from "src/ts/storage/chatDraft";
     import {
-        buildGridSections, buildManagerEntries, matchesFilter, matchesSearch, sortEntries,
-        type ManagerEntry, type ManagerFilter, type ManagerSort,
+        INACTIVE_DAY_PRESETS,
+        buildGridSections, buildManagerEntries, classifyBulkDeactivateGuard, formatCharacterBytes,
+        matchesFilter, matchesInactivePreset, matchesSearch, partitionBulkDeactivateTargets, sortEntries,
+        type CharStatsHint, type InactiveDaysPreset, type ManagerEntry, type ManagerFilter, type ManagerSort,
     } from "src/ts/characterManager";
     import {
         createFolder, findPlacement, isFolderEntry, moveCharacterInFolder, moveCharacterToFolder,
-        moveTopLevelEntry, rebuildOrder, removeFolderKeepItems, setHidden, type OrderLayoutItem,
+        moveTopLevelEntry, rebuildOrder, removeFolderKeepItems, setHidden, setPinned, type OrderLayoutItem,
     } from "src/ts/characterOrder";
     import { folderDisplayMode, type folder } from "src/ts/storage/database.svelte";
     import { FOLDER_COLOR_CLASS, folderIconComponent } from "./folderIcons";
@@ -55,28 +60,107 @@
     let searchLocal = $state('');
     let sort = $state<ManagerSort>('order');
     let filter = $state<ManagerFilter>('all');
+    let inactiveDaysStr = $state('0');
+    let includeUnknownActivity = $state(false);
+    let charStatsMap = $state<Map<string, CharStatsHint>>(new Map());
+    // Plain flags so loadCharStatsOnce never registers reactive reads/writes inside $effect.
+    let charStatsLoaded = false;
+    let charStatsLoading = false;
+    let draftChaIds = $state<Set<string>>(new Set());
     let selectMode = $state(false);
     let gridCompact = $state(loadGridCompact());
     let selectedIds = $state<Set<string>>(new Set());
     // A bulk trash / deactivation is running: its buttons stay disabled.
     let bulkBusy = $state(false);
 
+    let inactiveDays = $derived(Number(inactiveDaysStr) as InactiveDaysPreset);
     let search = $derived(externalSearch ?? searchLocal);
-    let entries = $derived(buildManagerEntries(DBState.db));
+    let entries = $derived(buildManagerEntries(DBState.db, charStatsMap.size > 0 ? charStatsMap : undefined));
     let liveEntries = $derived([...entries.values()].filter((e) => !e.trashed));
     let trashEntries = $derived([...entries.values()].filter((e) => e.trashed).filter((e) => matchesSearch(e.name, search)));
-    let visible = $derived((e: ManagerEntry) => matchesSearch(e.name, search) && matchesFilter(e, filter));
+    let visible = $derived((e: ManagerEntry) =>
+        matchesSearch(e.name, search)
+        && matchesFilter(e, filter)
+        && matchesInactivePreset(e, inactiveDays, includeUnknownActivity)
+    );
     let flatList = $derived(sortEntries(liveEntries.filter(visible), sort));
     // Grid tab: 'order' shows the rail as folder sections (empty folders only
     // while nothing narrows the view, so a new folder shows up right away);
     // other sorts have no sections and reuse flatList.
     let gridSections = $derived(sort === 'order'
-        ? buildGridSections(DBState.db.characterOrder, entries, visible, search.length === 0 && filter === 'all')
+        ? buildGridSections(DBState.db.characterOrder, entries, visible, search.length === 0 && filter === 'all' && inactiveDays === 0)
         : []);
     let gridList = $derived(sort === 'order' ? gridSections.flatMap((s) => s.items) : flatList);
-    let dragDisabled = $derived(search.length > 0 || filter !== 'all' || selectMode);
+    let dragDisabled = $derived(search.length > 0 || filter !== 'all' || inactiveDays > 0 || selectMode);
     let activeChaId = $derived(DBState.db.characters[$selectedCharID]?.chaId);
     let folders = $derived(DBState.db.characterOrder.filter(isFolderEntry));
+    let guardCtx = $derived({
+        activeChaId,
+        generatingIds: $generatingCharacterIds,
+        draftChaIds,
+    });
+    let inactivePartition = $derived(
+        inactiveDays > 0
+            ? partitionBulkDeactivateTargets(flatList, guardCtx)
+            : { eligible: [] as ManagerEntry[], excluded: [] }
+    );
+    let inactiveEligibleBytes = $derived(inactivePartition.eligible.reduce((sum, e) => sum + e.estimatedBytes, 0));
+    let showSize = $derived(sort === 'size' || inactiveDays > 0);
+
+    function guardLabelFor(entry: ManagerEntry): string | null {
+        const reason = classifyBulkDeactivateGuard(entry, guardCtx);
+        if (reason === 'pinned') return language.guardPinned;
+        if (reason === 'active') return language.guardActive;
+        if (reason === 'generating') return language.guardGenerating;
+        if (reason === 'draft') return language.guardDraft;
+        return null;
+    }
+
+    async function loadCharStatsOnce() {
+        if (charStatsLoaded || charStatsLoading) return;
+        charStatsLoading = true;
+        try {
+            const res = await forageStorage.authenticatedFetch('/api/db/stats/characters');
+            if (!res.ok) return;
+            const json = await res.json();
+            const next = new Map<string, CharStatsHint>();
+            for (const c of Array.isArray(json?.characters) ? json.characters : []) {
+                if (typeof c?.chaId !== 'string') continue;
+                next.set(c.chaId, {
+                    totalBytes: typeof c.totalBytes === 'number' && Number.isFinite(c.totalBytes) ? c.totalBytes : 0,
+                    lastActivity: typeof c.lastActivity === 'number' && Number.isFinite(c.lastActivity) ? c.lastActivity : 0,
+                });
+            }
+            charStatsMap = next;
+            charStatsLoaded = true;
+        } catch {
+            // Non-fatal: keep local character estimates if server stats are unavailable.
+        } finally {
+            charStatsLoading = false;
+        }
+    }
+
+    async function refreshDraftChaIds() {
+        try {
+            draftChaIds = await getDraftCharacterIds();
+        } catch {
+            draftChaIds = new Set();
+        }
+    }
+
+    function onInactiveDaysChange(e: Event & { currentTarget: EventTarget & HTMLSelectElement }) {
+        const nextDays = Number(e.currentTarget.value);
+        if (nextDays > 0 && sort === 'order') sort = 'size';
+    }
+
+    $effect(() => {
+        if (inactiveDays > 0) {
+            void loadCharStatsOnce();
+            void refreshDraftChaIds();
+        } else if (sort === 'size') {
+            void loadCharStatsOnce();
+        }
+    });
 
     function loadGridCompact(): boolean {
         try { return localStorage.getItem('risu-character-manager-grid-compact') === '1'; } catch { return false; }
@@ -127,6 +211,10 @@
 
     function setHiddenFor(chaIds: string[], value: boolean) {
         DBState.db.nodeOnlyHiddenCharacterIds = setHidden(DBState.db.nodeOnlyHiddenCharacterIds ?? [], chaIds, value);
+    }
+
+    function setPinnedFor(chaIds: string[], value: boolean) {
+        DBState.db.nodeOnlyVaultPinnedChaIds = setPinned(DBState.db.nodeOnlyVaultPinnedChaIds ?? [], chaIds, value);
     }
 
     async function moveToFolderPrompt(chaIds: string[]) {
@@ -258,6 +346,16 @@
         clearSelection();
     }
 
+    function bulkPinned(value: boolean) {
+        setPinnedFor(selectedEntries().map((e) => e.chaId), value);
+        clearSelection();
+    }
+
+    function selectInactiveEligible() {
+        selectMode = true;
+        selectedIds = new Set(inactivePartition.eligible.map((e) => e.chaId));
+    }
+
     async function bulkMove() {
         await moveToFolderPrompt(selectedEntries().map((e) => e.chaId));
         clearSelection();
@@ -275,33 +373,72 @@
         const done = outcome.done + extraDone;
         const failed = [...outcome.failed, ...outcome.lost.map((l) => ({ ...l, reason: '' }))];
         if (outcome.stopped) alertError(language.bulkArchiveStopped);
-        else if (failed.length > 0) alertError(language.bulkArchiveFailed(done, failed.length, bulkList(failed)));
-        else if (done > 0) notifySuccess(language.bulkArchiveDone(done, trash));
+        else if (failed.length > 0) {
+            const msg = language.bulkArchiveFailed(done, failed.length, bulkList(failed));
+            alertError(outcome.skipped.length > 0 ? `${msg}\n${language.bulkArchiveSkippedProtected(outcome.skipped.length)}` : msg);
+        } else if (outcome.skipped.length > 0) {
+            const msg = language.bulkArchiveSkippedProtected(outcome.skipped.length);
+            alertError(done > 0 ? `${language.bulkArchiveDone(done, trash)}\n${msg}` : msg);
+        } else if (done > 0) notifySuccess(language.bulkArchiveDone(done, trash));
     }
 
-    async function bulkDeactivate() {
-        if (bulkBusy) return;
-        const targets = selectedEntries().filter((e) => !e.archived);
-        if (targets.length === 0) return;
-        if (!await alertConfirm(language.deactivateSelectedConfirm(targets.length))) return;
+    async function runGuardedDeactivate(candidates: ManagerEntry[]) {
+        if (bulkBusy || candidates.length === 0) return;
         bulkBusy = true;
+        let cleared = false;
         try {
-            const first = await archiveCharacters(targets.map((e) => e.chaId));
+            await refreshDraftChaIds();
+            const { eligible, excluded } = partitionBulkDeactivateTargets(candidates, {
+                activeChaId,
+                generatingIds: get(generatingCharacterIds),
+                draftChaIds,
+            });
+            if (eligible.length === 0) {
+                alertError(language.bulkDeactivateAllProtected);
+                return;
+            }
+            const totalBytes = eligible.reduce((sum, e) => sum + e.estimatedBytes, 0);
+            const confirmMsg = excluded.length > 0
+                ? language.deactivateSelectedWithExcludedConfirm(eligible.length, excluded.length, formatCharacterBytes(totalBytes))
+                : language.deactivateSelectedConfirm(eligible.length);
+            if (!await alertConfirm(confirmMsg)) return;
+            // Re-check client-only guards right before calling the server (TOCTOU).
+            const finalIds = partitionBulkDeactivateTargets(eligible, {
+                activeChaId,
+                generatingIds: get(generatingCharacterIds),
+                draftChaIds,
+            }).eligible.map((e) => e.chaId);
+            if (finalIds.length === 0) {
+                alertError(language.bulkDeactivateAllProtected);
+                return;
+            }
+            cleared = true;
+            const first = await archiveCharacters(finalIds, { respectGuards: true });
             let outcome = first;
             // Characters with chats that have no content anywhere: one question
             // for all of them, then one more run that keeps those as empty chats.
             if (!first.stopped && first.lost.length > 0
                 && await alertConfirm(language.bulkDeactivateLostChats(first.lost.length, bulkList(first.lost)))) {
-                const second = await archiveCharacters(first.lost.map((l) => l.chaId), { acceptLostChats: true });
-                outcome = { done: first.done + second.done, failed: [...first.failed, ...second.failed], lost: second.lost, stopped: second.stopped };
+                const second = await archiveCharacters(first.lost.map((l) => l.chaId), { acceptLostChats: true, respectGuards: true });
+                outcome = {
+                    done: first.done + second.done,
+                    failed: [...first.failed, ...second.failed],
+                    lost: second.lost,
+                    skipped: [...first.skipped, ...second.skipped],
+                    stopped: second.stopped,
+                };
             }
             reportBulk(outcome, false);
         } catch (error) {
             alertError(language.deactivateCharacterFailed + (error instanceof Error ? error.message : String(error)));
         } finally {
             bulkBusy = false;
-            clearSelection();
+            if (cleared) clearSelection();
         }
+    }
+
+    async function bulkDeactivate() {
+        await runGuardedDeactivate(selectedEntries().filter((e) => !e.archived));
     }
 
     async function bulkTrash() {
@@ -319,7 +456,7 @@
             const live = targets.filter((e) => !e.archived).map((e) => e.chaId);
             const outcome = live.length > 0
                 ? await archiveCharacters(live, { trash: true })
-                : { done: 0, failed: [], lost: [], stopped: false };
+                : { done: 0, failed: [], lost: [], skipped: [], stopped: false };
             reportBulk(outcome, true, marked);
         } catch (error) {
             alertError(language.deactivateCharacterFailed + (error instanceof Error ? error.message : String(error)));
@@ -332,6 +469,11 @@
 
 {#snippet rowMenu(entry: ManagerEntry)}
     <ShDropdownMenuItem onSelect={() => open(entry)}><SquareArrowOutUpRightIcon /><span>{language.openCharacter}</span></ShDropdownMenuItem>
+    {#if entry.pinned}
+        <ShDropdownMenuItem onSelect={() => setPinnedFor([entry.chaId], false)}><PinOffIcon /><span>{language.unpinCharacter}</span></ShDropdownMenuItem>
+    {:else}
+        <ShDropdownMenuItem onSelect={() => setPinnedFor([entry.chaId], true)}><PinIcon /><span>{language.pinCharacter}</span></ShDropdownMenuItem>
+    {/if}
     {#if entry.hidden}
         <ShDropdownMenuItem onSelect={() => setHiddenFor([entry.chaId], false)}><EyeIcon /><span>{language.showInSidebar}</span></ShDropdownMenuItem>
     {:else}
@@ -430,22 +572,30 @@
                 <ShButton size="sm" variant="outline" onclick={newFolder}><FolderPlusIcon /><span class="max-sm:hidden">{language.folderNew}</span></ShButton>
                 <ShButton size="sm" onclick={addNew}><PlusIcon /><span class="max-sm:hidden">{language.addCharacter}</span></ShButton>
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
                 <ShSelect bind:value={sort} size="sm" className="w-36 max-sm:grow">
                     <OptionInput value="order">{language.sortSidebarOrder}</OptionInput>
                     <OptionInput value="recent">{language.sortRecentChats}</OptionInput>
                     <OptionInput value="name">{language.sortByName}</OptionInput>
                     <OptionInput value="created">{language.sortByCreated}</OptionInput>
                     <OptionInput value="chats">{language.sortByChatCount}</OptionInput>
+                    <OptionInput value="size">{language.sortBySize}</OptionInput>
                 </ShSelect>
                 <ShSelect bind:value={filter} size="sm" className="w-36 max-sm:grow">
                     <OptionInput value="all">{language.filterAll}</OptionInput>
                     <OptionInput value="hidden">{language.filterHiddenOnly}</OptionInput>
                     <OptionInput value="archived">{language.filterArchivedOnly}</OptionInput>
+                    <OptionInput value="pinned">{language.filterPinnedOnly}</OptionInput>
+                </ShSelect>
+                <ShSelect bind:value={inactiveDaysStr} size="sm" className="w-40 max-sm:grow" onchange={onInactiveDaysChange}>
+                    <OptionInput value="0">{language.inactiveFilterOff}</OptionInput>
+                    {#each INACTIVE_DAY_PRESETS as days (days)}
+                        <OptionInput value={String(days)}>{language.inactiveDaysOption(days)}</OptionInput>
+                    {/each}
                 </ShSelect>
                 <div class="grow max-sm:hidden"></div>
                 {#if tab === 0}
-                    <ShToggle bind:pressed={selectMode} size="sm" onPressedChange={(v) => { if (!v) clearSelection() }}>{language.select}</ShToggle>
+                    <ShToggle bind:pressed={selectMode} size="sm" onPressedChange={(v) => { if (v) void refreshDraftChaIds(); else clearSelection() }}>{language.select}</ShToggle>
                 {:else}
                     <label class="flex items-center gap-2 cursor-pointer select-none text-sm text-textcolor2">
                         <ShSwitch checked={gridCompact} onCheckedChange={setGridCompact} />
@@ -459,10 +609,28 @@
             <div class="px-4 pb-2 text-xs text-textcolor2">{language.hiddenFromSidebarHint}</div>
         {/if}
 
+        {#if tab === 0 && inactiveDays > 0}
+            <div class="mx-4 mb-2 flex flex-wrap items-center gap-2 rounded-md border border-darkborderc bg-bgcolor px-3 py-2 text-xs text-textcolor">
+                <label class="flex items-center gap-2 cursor-pointer select-none text-textcolor2">
+                    <ShSwitch bind:checked={includeUnknownActivity} />
+                    {language.inactiveIncludeUnknown}
+                </label>
+                <span class="tabular-nums text-textcolor2">{language.inactiveCleanupSummary(inactivePartition.eligible.length, formatCharacterBytes(inactiveEligibleBytes))}</span>
+                {#if inactivePartition.excluded.length > 0}
+                    <span class="tabular-nums text-textcolor2">· {language.inactiveExcludedSummary(inactivePartition.excluded.length)}</span>
+                {/if}
+                <div class="grow"></div>
+                <ShButton variant="outline" size="xs" disabled={inactivePartition.eligible.length === 0 || bulkBusy} onclick={selectInactiveEligible}>{language.selectEligible}</ShButton>
+                <ShButton variant="ghost" size="xs" disabled={inactivePartition.eligible.length === 0 || bulkBusy} onclick={() => runGuardedDeactivate(flatList)}><ArchiveIcon />{language.deactivateEligible}</ShButton>
+            </div>
+        {/if}
+
         {#if selectMode && tab === 0}
             <div class="mx-4 mb-2 flex flex-wrap items-center gap-2 rounded-md border border-darkborderc bg-bgcolor px-3 py-2 text-sm text-textcolor">
                 <span class="font-medium">{language.selectionCount(selectedIds.size)}</span>
                 <div class="grow"></div>
+                <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={() => bulkPinned(true)}><PinIcon />{language.pinSelected}</ShButton>
+                <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={() => bulkPinned(false)}><PinOffIcon />{language.unpinSelected}</ShButton>
                 <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={() => bulkHidden(true)}><EyeOffIcon />{language.hideFromSidebar}</ShButton>
                 <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={() => bulkHidden(false)}><EyeIcon />{language.showInSidebar}</ShButton>
                 <ShButton variant="ghost" size="xs" disabled={selectedIds.size === 0} onclick={bulkMove}><FolderIcon />{language.folderMoveTo}</ShButton>
@@ -527,6 +695,8 @@
                     selectable={selectMode}
                     {selectedIds}
                     {activeChaId}
+                    {showSize}
+                    guardLabelFor={inactiveDays > 0 || selectMode ? guardLabelFor : undefined}
                     onOpen={open}
                     onToggleSelect={toggleSelect}
                     {onLayoutChange}
@@ -541,6 +711,8 @@
                             selectable={selectMode}
                             selected={selectedIds.has(entry.chaId)}
                             active={activeChaId === entry.chaId}
+                            {showSize}
+                            guardLabel={inactiveDays > 0 || selectMode ? guardLabelFor(entry) : null}
                             onOpen={open}
                             onToggleSelect={toggleSelect}
                             menu={rowMenu}

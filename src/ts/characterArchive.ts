@@ -157,6 +157,8 @@ export interface BulkArchiveOutcome {
     failed: { chaId: string; name: string; reason: string }[]
     /** Refused because some chats have no content anywhere (only without acceptLostChats). */
     lost: { chaId: string; name: string; chats: string[] }[]
+    /** Skipped by server-side guard revalidation (pinned or has an unsent draft). */
+    skipped: { chaId: string; name: string; code: 'ARCHIVE_PINNED' | 'ARCHIVE_HAS_DRAFT'; reason: string }[]
     /** A save did not land; later chunks were not attempted. */
     stopped: boolean
 }
@@ -203,10 +205,10 @@ function applyArchived(successes: { chaId: string; stub: any }[], trash: boolean
  * and saved before the next one starts, so every character that leaves the
  * list is on the server first. A progress overlay stays up for the whole run.
  */
-export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean; acceptLostChats?: boolean } = {}): Promise<BulkArchiveOutcome> {
+export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean; acceptLostChats?: boolean; respectGuards?: boolean } = {}): Promise<BulkArchiveOutcome> {
     if (bulkArchiveRunning) throw new Error(language.bulkArchiveBusy)
     bulkArchiveRunning = true
-    const outcome: BulkArchiveOutcome = { done: 0, failed: [], lost: [], stopped: false }
+    const outcome: BulkArchiveOutcome = { done: 0, failed: [], lost: [], skipped: [], stopped: false }
     const trash = !!arg.trash
     const progress = (done: number, total: number) =>
         loadingOverlayStore.set({ active: true, text: language.bulkArchiveProgress(done, total, trash), onCancel: null })
@@ -232,9 +234,12 @@ export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean
         if (targets.length === 0) return outcome
         progress(0, targets.length)
         if (!await flushSaves()) throw new Error(language.archiveSaveFailed)
+        const batchOpts = arg.respectGuards
+            ? { acceptLostChats: arg.acceptLostChats ?? trash, respectGuards: true }
+            : { acceptLostChats: arg.acceptLostChats ?? trash }
         for (let i = 0; i < targets.length; i += BULK_ARCHIVE_CHUNK) {
             const chunk = targets.slice(i, i + BULK_ARCHIVE_CHUNK)
-            const results: ArchiveBatchResult[] = await storage().archiveCharacters(chunk, { acceptLostChats: arg.acceptLostChats ?? trash })
+            const results: ArchiveBatchResult[] = await storage().archiveCharacters(chunk, batchOpts)
             const successes: { chaId: string; stub: any }[] = []
             for (const r of results) {
                 const name = names.get(r.chaId) ?? r.chaId
@@ -244,6 +249,7 @@ export async function archiveCharacters(chaIds: string[], arg: { trash?: boolean
                 }
                 const f = r as Extract<ArchiveBatchResult, { ok: false }>
                 if (f.code === 'ARCHIVE_CHATS_UNAVAILABLE') outcome.lost.push({ chaId: f.chaId, name, chats: f.chats ?? [] })
+                else if (f.code === 'ARCHIVE_PINNED' || f.code === 'ARCHIVE_HAS_DRAFT') outcome.skipped.push({ chaId: f.chaId, name, code: f.code, reason: f.error })
                 else outcome.failed.push({ chaId: f.chaId, name, reason: f.error })
             }
             outcome.done += applyArchived(successes, trash)

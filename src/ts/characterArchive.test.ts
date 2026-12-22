@@ -181,6 +181,26 @@ describe('archiveCharacters (bulk)', () => {
         expect(out.done).toBe(1)
         expect(out.failed).toEqual([{ chaId: 'c1', name: 'C1', reason: 'bad' }])
         expect(out.lost).toEqual([{ chaId: 'c2', name: 'C2', chats: ['X'] }])
+        expect(out.skipped).toEqual([])
+    })
+
+    test('forwards respectGuards and separates server-skipped pinned/draft characters', async () => {
+        state.db = { characters: chars(3), nodeOnlyArchivedCharacters: [] }
+        storage.archiveCharacters.mockResolvedValue([
+            { chaId: 'c0', ok: true, stub: { chaId: 'c0' } },
+            { chaId: 'c1', ok: false, code: 'ARCHIVE_PINNED', error: 'Character is pinned' },
+            { chaId: 'c2', ok: false, code: 'ARCHIVE_HAS_DRAFT', error: 'Character has an unsent draft' },
+        ])
+        const out = await archiveCharacters(['c0', 'c1', 'c2'], { respectGuards: true })
+        expect(storage.archiveCharacters).toHaveBeenCalledWith(['c0', 'c1', 'c2'], { acceptLostChats: false, respectGuards: true })
+        expect(state.db.characters.map((c: any) => c.chaId)).toEqual(['c1', 'c2'])
+        expect(out.done).toBe(1)
+        expect(out.failed).toEqual([])
+        expect(out.lost).toEqual([])
+        expect(out.skipped).toEqual([
+            { chaId: 'c1', name: 'C1', code: 'ARCHIVE_PINNED', reason: 'Character is pinned' },
+            { chaId: 'c2', name: 'C2', code: 'ARCHIVE_HAS_DRAFT', reason: 'Character has an unsent draft' },
+        ])
     })
 
     test('stops before the next chunk when a save does not land', async () => {

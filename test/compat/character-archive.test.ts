@@ -191,7 +191,7 @@ describe('character archive', () => {
 
     const cs = await charStats()
     const row = cs.characters.find((c: any) => c.chaId === ARCH)
-    expect(row).toMatchObject({ archived: true, archiveMissing: false })
+    expect(row).toMatchObject({ archived: true, archiveMissing: false, lastActivity: 1000 })
     expect(row.imgBytes).toBeGreaterThan(0)
     expect(row.chatBytes).toBeGreaterThan(0)
     expect(cs.orphan).toMatchObject({ available: true, count: 1 })
@@ -378,5 +378,158 @@ describe('character archive', () => {
     expect(s.prefixes['archive/'].count).toBe(0)
     expect(s.prefixes['archive-meta/'].count).toBe(0)
     expect(s.archiveOrphan).toMatchObject({ available: true, count: 0 })
+  })
+})
+
+// ── Issue #138: inactive-character bulk archive (stats activity + guards) ──
+
+function buildActivityAndGuardBackup(): Buffer {
+  const mkChat = (id: string, lastDate: number, times: number[]) => ({
+    id, name: `Chat ${id}`, lastDate, localLore: [], scriptstate: {}, note: '',
+    message: times.map((time, i) => ({ role: i % 2 ? 'char' : 'user', data: `msg ${i}`, time })),
+  })
+  const characters = [
+    {
+      chaId: 'act-interaction', type: 'character', name: 'Interaction Wins', desc: '', firstMessage: 'hi', image: '',
+      chats: [mkChat('ai-chat', 3000, [1000, 2000])], chatPage: 0, lastInteraction: 9000,
+    },
+    {
+      chaId: 'act-lastdate', type: 'character', name: 'LastDate Wins', desc: '', firstMessage: 'hi', image: '',
+      chats: [mkChat('al-chat', 8000, [2000, 3000])], chatPage: 0, lastInteraction: 1000,
+    },
+    {
+      chaId: 'act-message', type: 'character', name: 'Message Time Wins', desc: '', firstMessage: 'hi', image: '',
+      chats: [mkChat('am-chat', 5000, [6000, 7000])], chatPage: 0, lastInteraction: 1000,
+    },
+    {
+      chaId: 'act-lazy', type: 'character', name: 'Lazy Chat', desc: '', firstMessage: 'hi', image: '',
+      chats: [mkChat('lazy-chat', 200, [300])], chatPage: 0, lastInteraction: 100,
+    },
+    {
+      chaId: 'guard-pinned', type: 'character', name: 'Pinned', desc: '', firstMessage: 'hi', image: '',
+      chats: [mkChat('gp-chat', 500, [600])], chatPage: 0, lastInteraction: 4242,
+    },
+    {
+      chaId: 'guard-draft', type: 'character', name: 'Draft', desc: '', firstMessage: 'hi', image: '',
+      chats: [mkChat('gd-chat', 500, [600])], chatPage: 0, lastInteraction: 4343,
+    },
+    {
+      chaId: 'guard-free', type: 'character', name: 'Free', desc: '', firstMessage: 'hi', image: '',
+      chats: [mkChat('gf-chat', 500, [600])], chatPage: 0, lastInteraction: 4444,
+    },
+  ]
+  const database = {
+    characters,
+    characterOrder: characters.map((c) => c.chaId),
+    nodeOnlyVaultPinnedChaIds: ['guard-pinned'],
+    apiType: 'openai', mainPrompt: '', jailbreak: '', globalNote: '',
+    temperature: 80, maxContext: 4000, maxResponse: 300, frequencyPenalty: 70, PresensePenalty: 70,
+    personas: [{ name: 'Default', icon: '', personaPrompt: '' }],
+    botPresets: [], botPresetsId: 0, moduleIntergration: [], selectedCharacter: 0,
+  }
+  return encodeBackup([{ name: 'database.risudat', data: encodeDb(database) }])
+}
+
+describe('inactive-character bulk archive guards and activity stats', () => {
+  let guardSrv: ServerHandle
+  let guardClient: RisuClient
+
+  beforeAll(async () => {
+    guardSrv = await spawnServer({ env: { POCKETRISU_CHUNK_THRESHOLD: '4096', POCKETRISU_ARCHIVE_ORPHAN_GRACE_MS: '0' } })
+    guardClient = await createClient(guardSrv.port, guardSrv.password)
+    const imported = await guardClient.importBackup(buildActivityAndGuardBackup())
+    expect(imported.ok).toBe(true)
+  })
+  afterAll(async () => { await guardSrv?.cleanup() })
+
+  async function activityStats() {
+    const res = await guardClient.fetch('/api/db/stats/characters')
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    return new Map<string, any>(body.characters.map((c: any) => [c.chaId, c]))
+  }
+
+  test('lastActivity reflects the max of lastInteraction, chat.lastDate and message time', async () => {
+    const rows = await activityStats()
+    expect(rows.get('act-interaction').lastActivity).toBe(9000)
+    expect(rows.get('act-lastdate').lastActivity).toBe(8000)
+    expect(rows.get('act-message').lastActivity).toBe(7000)
+    expect(rows.get('act-lazy').lastActivity).toBe(300)
+  })
+
+  test('lastActivity picks up a newer chat body held by the chat store', async () => {
+    const updatedChat = {
+      id: 'lazy-chat', name: 'Chat lazy-chat', lastDate: 250,
+      localLore: [], scriptstate: {}, note: '',
+      message: [
+        { role: 'user', data: 'msg 0', time: 300 },
+        { role: 'char', data: 'new message', time: 123456 },
+      ],
+    }
+    const saved = await guardClient.fetch('/api/chat-content/act-lazy/0', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-chat-id': 'lazy-chat' },
+      body: new Uint8Array(encodeDb(updatedChat)),
+    })
+    expect(saved.status).toBe(200)
+    const rows = await activityStats()
+    expect(rows.get('act-lazy').lastActivity).toBe(123456)
+  })
+
+  test('archive-batch with respectGuards skips pinned and draft characters', async () => {
+    const written = await guardClient.fetch('/api/write', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'file-path': hex('drafts/guard-draft/draft-chat') },
+      body: new TextEncoder().encode(JSON.stringify({ m: 'unsent draft', t: '' })),
+    })
+    expect(written.status).toBe(200)
+
+    const res = await guardClient.fetch('/api/characters/archive-batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chaIds: ['guard-pinned', 'guard-draft', 'guard-free'], respectGuards: true }),
+    })
+    expect(res.status).toBe(200)
+    const body = await res.json() as any
+    expect(body.ok).toBe(true)
+    const results = new Map<string, any>(body.results.map((r: any) => [r.chaId, r]))
+    expect(results.get('guard-pinned')).toMatchObject({ ok: false, code: 'ARCHIVE_PINNED' })
+    expect(results.get('guard-draft')).toMatchObject({ ok: false, code: 'ARCHIVE_HAS_DRAFT' })
+    expect(results.get('guard-free')).toMatchObject({ ok: true })
+    expect(results.get('guard-free').stub).toMatchObject({ chaId: 'guard-free' })
+
+    const statsRes = await guardClient.fetch('/api/db/stats')
+    expect(statsRes.status).toBe(200)
+    const s = await statsRes.json() as any
+    expect(s.prefixes['archive/'].count).toBe(1)
+    expect(s.prefixes['archive-meta/'].count).toBe(1)
+  })
+
+  test('archive-batch without respectGuards keeps existing archive behavior', async () => {
+    const omitted = await guardClient.fetch('/api/characters/archive-batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chaIds: ['guard-pinned'] }),
+    })
+    expect(omitted.status).toBe(200)
+    const omittedBody = await omitted.json() as any
+    expect(omittedBody.results[0]).toMatchObject({ chaId: 'guard-pinned', ok: true })
+    expect(omittedBody.results[0].stub).toMatchObject({ chaId: 'guard-pinned' })
+
+    const explicitFalse = await guardClient.fetch('/api/characters/archive-batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chaIds: ['guard-draft'], respectGuards: false }),
+    })
+    expect(explicitFalse.status).toBe(200)
+    const falseBody = await explicitFalse.json() as any
+    expect(falseBody.results[0]).toMatchObject({ chaId: 'guard-draft', ok: true })
+    expect(falseBody.results[0].stub).toMatchObject({ chaId: 'guard-draft' })
+
+    const statsRes = await guardClient.fetch('/api/db/stats')
+    expect(statsRes.status).toBe(200)
+    const s = await statsRes.json() as any
+    expect(s.prefixes['archive/'].count).toBe(3)
+    expect(s.prefixes['archive-meta/'].count).toBe(3)
   })
 })

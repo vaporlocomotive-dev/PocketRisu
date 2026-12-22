@@ -2,7 +2,7 @@
     // One character row in the manager. The header line opens the character;
     // the ⋯ menu content comes from the parent (order-mode items differ).
     import type { Snippet } from "svelte";
-    import { ArchiveIcon, EllipsisVerticalIcon, EyeOffIcon, MessageSquareIcon } from "@lucide/svelte";
+    import { ArchiveIcon, EllipsisVerticalIcon, EyeOffIcon, MessageSquareIcon, PinIcon } from "@lucide/svelte";
     import ShDropdownMenu from "src/lib/UI/GUI/ShDropdownMenu.svelte";
     import ShDropdownMenuTrigger from "src/lib/UI/GUI/ShDropdownMenuTrigger.svelte";
     import ShDropdownMenuContent from "src/lib/UI/GUI/ShDropdownMenuContent.svelte";
@@ -11,19 +11,21 @@
     import { makeAgoText } from "src/ts/util";
     import { DBState } from "src/ts/stores.svelte";
     import { language } from "src/lang";
-    import type { ManagerEntry } from "src/ts/characterManager";
+    import { formatCharacterBytes, type ManagerEntry } from "src/ts/characterManager";
 
     interface Props {
         entry: ManagerEntry;
         selectable?: boolean;
         selected?: boolean;
         active?: boolean;
+        showSize?: boolean;
+        guardLabel?: string | null;
         onOpen: (entry: ManagerEntry) => void;
         onToggleSelect?: (entry: ManagerEntry) => void;
         menu?: Snippet<[ManagerEntry]>;
     }
 
-    let { entry, selectable = false, selected = false, active = false, onOpen, onToggleSelect, menu }: Props = $props();
+    let { entry, selectable = false, selected = false, active = false, showSize = false, guardLabel = null, onOpen, onToggleSelect, menu }: Props = $props();
 
     function activate() {
         if (selectable) onToggleSelect?.(entry);
@@ -64,6 +66,11 @@
     <div class="flex-1 min-w-0 flex flex-col">
         <div class="flex items-center gap-1.5 min-w-0">
             <span class="truncate text-sm font-medium">{entry.name}</span>
+            {#if entry.pinned}
+                <span class="shrink-0 inline-flex items-center gap-0.5 rounded border border-darkborderc px-1 py-0.5 text-[10px] leading-none text-textcolor2">
+                    <PinIcon size={10} />{language.pinnedBadge}
+                </span>
+            {/if}
             {#if entry.hidden}
                 <span class="shrink-0 inline-flex items-center gap-0.5 rounded border border-darkborderc px-1 py-0.5 text-[10px] leading-none text-textcolor2" title={language.hiddenFromSidebarHint}>
                     <EyeOffIcon size={10} />{language.hiddenBadge}
@@ -73,14 +80,22 @@
                 <span class="shrink-0 inline-flex items-center gap-0.5 rounded border border-darkborderc px-1 py-0.5 text-[10px] leading-none text-textcolor2">
                     <ArchiveIcon size={10} />{language.deactivatedBadge}
                 </span>
+            {:else if guardLabel && !entry.pinned}
+                <span class="shrink-0 inline-flex items-center rounded border border-darkborderc px-1 py-0.5 text-[10px] leading-none text-textcolor2">
+                    {guardLabel}
+                </span>
             {/if}
         </div>
         <div class="flex items-center gap-1 text-xs text-textcolor2">
             <span>{entry.chatCount}</span>
             <MessageSquareIcon size={12} />
-            {#if entry.lastInteraction > 0}
+            {#if entry.lastActivity > 0}
                 <span class="mx-1">|</span>
-                <span>{makeAgoText(entry.lastInteraction)}</span>
+                <span>{makeAgoText(entry.lastActivity)}</span>
+            {/if}
+            {#if showSize && entry.estimatedBytes > 0}
+                <span class="mx-1">|</span>
+                <span class="tabular-nums">{formatCharacterBytes(entry.estimatedBytes)}</span>
             {/if}
         </div>
     </div>

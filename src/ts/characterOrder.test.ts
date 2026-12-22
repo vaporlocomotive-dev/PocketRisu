@@ -11,6 +11,8 @@ import {
     findPlacement,
     setHidden,
     pruneHiddenCharacterIds,
+    setPinned,
+    prunePinnedCharacterIds,
     type OrderEntry,
 } from './characterOrder'
 
@@ -117,5 +119,11 @@ describe('characterOrder', () => {
         expect(setHidden(['a'], ['a', 'b'], true)).toEqual(['a', 'b'])
         expect(setHidden(['a', 'b'], ['a'], false)).toEqual(['b'])
         expect(pruneHiddenCharacterIds(['a', 'a', 'zz', 3 as unknown as string], new Set(['a']))).toEqual(['a'])
+    })
+
+    it('setPinned and prunePinnedCharacterIds dedupe and drop unknown ids', () => {
+        expect(setPinned(['a'], ['a', 'b'], true)).toEqual(['a', 'b'])
+        expect(setPinned(['a', 'b'], ['a'], false)).toEqual(['b'])
+        expect(prunePinnedCharacterIds(['a', 'a', 'gone', 7 as unknown as string], new Set(['a']))).toEqual(['a'])
     })
 })

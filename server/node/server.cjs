@@ -8770,6 +8770,7 @@ app.post('/api/characters/archive-batch', async (req, res, next) => {
         return res.status(400).json({ error: `chaIds must be 1-${ARCHIVE_BATCH_MAX} distinct character ids`, code: 'ARCHIVE_BAD_BATCH' });
     }
     const acceptLostChats = req.body?.acceptLostChats === true;
+    const respectGuards = req.body?.respectGuards === true;
     try {
         await queueStorageOperation(async () => {
             await flushPendingDb();
@@ -8777,10 +8778,21 @@ app.post('/api/characters/archive-batch', async (req, res, next) => {
                 return res.status(404).json({ error: 'No database', code: 'ARCHIVE_NO_DB' });
             }
             const db = dbCache[DB_HEX_KEY];
+            const pinnedSet = respectGuards
+                ? new Set(Array.isArray(db.nodeOnlyVaultPinnedChaIds) ? db.nodeOnlyVaultPinnedChaIds.filter((id) => typeof id === 'string') : [])
+                : new Set();
             const results = [];
             for (const chaId of chaIds) {
                 if (!isArchivableChaId(chaId)) {
                     results.push({ chaId, ok: false, error: 'Invalid character id', code: 'ARCHIVE_BAD_ID' });
+                    continue;
+                }
+                if (respectGuards && pinnedSet.has(chaId)) {
+                    results.push({ chaId, ok: false, code: 'ARCHIVE_PINNED', error: 'Character is pinned' });
+                    continue;
+                }
+                if (respectGuards && kvList(`drafts/${chaId}/`).length > 0) {
+                    results.push({ chaId, ok: false, code: 'ARCHIVE_HAS_DRAFT', error: 'Character has an unsent draft' });
                     continue;
                 }
                 try {
@@ -9511,6 +9523,12 @@ app.get('/api/db/stats', dbStatsRouteLimiter, async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+// Finite positive timestamp or 0 — stats timestamps may be missing, null,
+// negative or non-numeric in old databases.
+function positiveTs(v) {
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
 app.get('/api/db/stats/characters', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
@@ -9559,10 +9577,28 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
             }
             const remoteBytes = remoteSize.get(cha.chaId) || 0;
 
-            let chatBytes = 0;
             const charChats = fullChatStore?.get(cha.chaId);
+            let lastActivity = positiveTs(cha.lastInteraction);
+            if (Array.isArray(cha.chats)) {
+                for (const chat of cha.chats) {
+                    lastActivity = Math.max(lastActivity, positiveTs(chat?.lastDate));
+                    if (!charChats && Array.isArray(chat?.message)) {
+                        for (const msg of chat.message) {
+                            lastActivity = Math.max(lastActivity, positiveTs(msg?.time));
+                        }
+                    }
+                }
+            }
+
+            let chatBytes = 0;
             if (charChats) {
                 for (const chat of charChats.values()) {
+                    lastActivity = Math.max(lastActivity, positiveTs(chat?.lastDate));
+                    if (Array.isArray(chat?.message)) {
+                        for (const msg of chat.message) {
+                            lastActivity = Math.max(lastActivity, positiveTs(msg?.time));
+                        }
+                    }
                     try { chatBytes += JSON.stringify(chat).length; } catch { /* skip un-serializable */ }
                 }
             }
@@ -9580,6 +9616,7 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
                 name: cha.name || '',
                 image: cha.image || '',
                 trashed: !!cha.trashTime,
+                lastActivity,
                 cardBytes,
                 imgBytes: imgBytes + remoteBytes,
                 chatBytes,
@@ -9611,6 +9648,7 @@ app.get('/api/db/stats/characters', async (req, res, next) => {
                 name: stub.name || '',
                 image: stub.image || '',
                 trashed: isValidArchivedAt(stub.trashedAt),
+                lastActivity: positiveTs(stub.lastInteraction),
                 archived: true,
                 archiveMissing: !meta || !hasArchivePayload(stub.chaId, stub.archivedAt),
                 cardBytes,

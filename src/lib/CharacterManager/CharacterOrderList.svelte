@@ -26,6 +26,8 @@
         selectable?: boolean;
         selectedIds?: ReadonlySet<string>;
         activeChaId?: string;
+        showSize?: boolean;
+        guardLabelFor?: (entry: ManagerEntry) => string | null;
         onOpen: (entry: ManagerEntry) => void;
         onToggleSelect?: (entry: ManagerEntry) => void;
         onLayoutChange: (layout: OrderLayoutItem[]) => void;
@@ -35,7 +37,7 @@
 
     let {
         order, entries, visible, dragDisabled = false, selectable = false, selectedIds,
-        activeChaId, onOpen, onToggleSelect, onLayoutChange, rowMenu, folderMenu,
+        activeChaId, showSize = false, guardLabelFor, onOpen, onToggleSelect, onLayoutChange, rowMenu, folderMenu,
     }: Props = $props();
 
     const STORAGE_KEY = 'risu-character-manager-collapsed';
@@ -183,6 +185,8 @@
                 {selectable}
                 selected={selectedIds?.has(chaId) ?? false}
                 active={activeChaId === chaId}
+                {showSize}
+                guardLabel={guardLabelFor?.(e) ?? null}
                 {onOpen}
                 {onToggleSelect}
                 menu={rowMenu}

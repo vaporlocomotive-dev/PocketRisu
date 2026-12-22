@@ -386,6 +386,23 @@ impl ChatStore {
         total
     }
 
+    pub fn latest_activity_of(&self, cha_id: &str) -> i64 {
+        let inner = lock(&self.inner);
+        let Some(char_chats) = inner.chars.as_ref().and_then(|chars| chars.get(cha_id)) else {
+            return 0;
+        };
+        let mut latest = 0i64;
+        for chat in char_chats.values() {
+            latest = latest.max(positive_ts(chat.get("lastDate")));
+            if let Some(messages) = chat.get("message").and_then(Value::as_array) {
+                for msg in messages {
+                    latest = latest.max(positive_ts(msg.get("time")));
+                }
+            }
+        }
+        latest
+    }
+
     pub fn set_chat(&self, cha_id: &str, chat_id: &str, chat: Value) {
         self.store_chat(cha_id, chat_id, chat);
     }
@@ -447,6 +464,17 @@ pub fn use_instant() {
     let _ = Instant::now();
 }
 
+pub(crate) fn positive_ts(v: Option<&Value>) -> i64 {
+    let Some(v) = v else { return 0 };
+    if let Some(n) = v.as_i64() {
+        return n.max(0);
+    }
+    if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+        return f.min(i64::MAX as f64) as i64;
+    }
+    0
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -477,6 +505,33 @@ mod tests {
         assert_eq!(full["characters"][0]["chats"][0]["message"][0]["data"], Value::String("hi".into()));
         assert_eq!(full["characters"][0]["chats"][1]["name"], Value::String("B".into()));
         assert!(full["characters"][0]["chats"][0].get("_stub").is_none());
+    }
+
+    #[test]
+    fn latest_activity_of_takes_max_and_ignores_invalid_timestamps() {
+        let store = ChatStore::new();
+        assert_eq!(store.latest_activity_of("c1"), 0);
+        let mut db = serde_json::json!({
+            "characters": [
+                {
+                    "chaId": "c1",
+                    "chats": [
+                        { "id": "a", "lastDate": 500, "message": [{ "time": 900 }, { "time": 0 }, { "time": -5 }, { "time": "bad" }] },
+                        { "id": "b", "lastDate": 700.5, "message": [{ "time": 600 }, { "time": 1200.0 }] }
+                    ]
+                },
+                {
+                    "chaId": "c2",
+                    "chats": [{ "id": "x", "lastDate": -10, "message": [{ "time": 0 }, { "time": "nope" }] }]
+                },
+                { "chaId": "c3", "chats": [{ "id": "y", "lastDate": 800.9, "message": [] }] }
+            ]
+        });
+        store.init_from_disk(&mut db);
+        assert_eq!(store.latest_activity_of("c1"), 1200);
+        assert_eq!(store.latest_activity_of("c2"), 0);
+        assert_eq!(store.latest_activity_of("c3"), 800);
+        assert_eq!(store.latest_activity_of("unknown"), 0);
     }
 
     #[test]

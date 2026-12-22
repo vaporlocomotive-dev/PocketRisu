@@ -191,3 +191,13 @@ export function pruneHiddenCharacterIds(hidden: readonly string[], known: Readon
     }
     return out
 }
+
+/** Add or remove ids from the pinned (bulk-deactivation protected) list (deduplicated, order preserved). */
+export function setPinned(pinned: readonly string[], chaIds: readonly string[], value: boolean): string[] {
+    return setHidden(pinned, chaIds, value)
+}
+
+/** Drop pinned ids that no longer exist anywhere (`known` = every live, trashed and deactivated chaId). */
+export function prunePinnedCharacterIds(pinned: readonly string[], known: ReadonlySet<string>): string[] {
+    return pruneHiddenCharacterIds(pinned, known)
+}
