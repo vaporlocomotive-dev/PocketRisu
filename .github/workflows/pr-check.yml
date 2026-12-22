@@ -51,7 +51,7 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/orgs/vaporlocomotive-dev/actions/runners?per_page=100" \
-            | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) | (index("main-pc") != null and index("isolated") != null)))] | length' 2>/dev/null || echo 0)"
+            | jq '[.runners[] | select(.status == "online" and .busy == false and ((.labels | map(.name)) | (index("main-pc") != null and index("isolated") != null)))] | length' 2>/dev/null || echo 0)"
           echo "main-pc isolated online runners: ${online:-0}"
           if [ "${online:-0}" -gt 0 ]; then
             echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"

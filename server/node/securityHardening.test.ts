@@ -1093,11 +1093,15 @@ describe('security and durability hardening regressions', () => {
     })
     expect(manifestRes.status).toBe(400)
 
-    // 8. Dockerfile runtime stage uses clean node:24-slim with pinned cloudflared SHA-256 and no runtime downloadCloudflared
+    // 8. Dockerfile runtime stage uses digest-pinned images with pinned cloudflared SHA-256 and no runtime downloadCloudflared
     const repoRoot = path.resolve(__dirname, '../..')
     const dockerfileSrc = await fs.readFile(path.join(repoRoot, 'Dockerfile'), 'utf8')
-    expect(dockerfileSrc).toMatch(/^FROM node:24-slim AS runtime$/m)
+    expect(dockerfileSrc).toMatch(/^FROM node:24-slim@sha256:[0-9a-f]{64} AS runtime$/m)
     expect(dockerfileSrc).toContain('sha256sum -c -')
+    const dockerfileRustSrc = await fs.readFile(path.join(repoRoot, 'Dockerfile.rust'), 'utf8')
+    expect(dockerfileRustSrc).toMatch(/^FROM node:24-slim@sha256:[0-9a-f]{64} AS frontend$/m)
+    expect(dockerfileRustSrc).toMatch(/^FROM rust:1-bookworm@sha256:[0-9a-f]{64} AS rust-builder$/m)
+    expect(dockerfileRustSrc).toMatch(/^FROM debian:bookworm-slim@sha256:[0-9a-f]{64} AS runtime$/m)
     const serverSrc = await fs.readFile(path.join(repoRoot, 'server/node/server.cjs'), 'utf8')
     expect(serverSrc).not.toContain('async function downloadCloudflared')
   })
