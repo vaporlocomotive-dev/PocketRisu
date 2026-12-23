@@ -4,6 +4,7 @@ import express from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { createRequire } from 'node:module'
 import pkg from './request-logs.cjs'
 
 const { createRequestLogs, truncateBody, truncateTail, dayKey } = pkg as {
@@ -574,5 +575,45 @@ describe('routes', () => {
 
         await fetch(`${base}/api/request-logs?usage=1`, { method: 'DELETE', headers: { 'risu-auth': AUTH_TOKEN } })
         expect((await (await get('/api/request-logs/usage')).json()).total.requests).toBe(0)
+    })
+
+    it('enables auto_vacuum = INCREMENTAL on fresh and legacy NONE databases', () => {
+        const Database = createRequire(import.meta.url)('better-sqlite3')
+
+        // Fresh DB created by createRequestLogs must have auto_vacuum = 2 (INCREMENTAL)
+        const freshDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reqlogs-av-fresh-'))
+        try {
+            const fresh = createRequestLogs({ saveDir: freshDir })
+            fresh.close()
+            const checkFresh = new Database(path.join(freshDir, 'request-logs.db'), { readonly: true })
+            try {
+                expect(checkFresh.pragma('auto_vacuum', { simple: true })).toBe(2)
+            } finally {
+                checkFresh.close()
+            }
+        } finally {
+            fs.rmSync(freshDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+        }
+
+        // Legacy DB with auto_vacuum = 0 (NONE) must be upgraded to 2 (INCREMENTAL)
+        const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reqlogs-av-legacy-'))
+        try {
+            const legacyPath = path.join(legacyDir, 'request-logs.db')
+            const legacyDb = new Database(legacyPath)
+            legacyDb.pragma('auto_vacuum = NONE')
+            legacyDb.exec('CREATE TABLE legacy_seed (id INTEGER PRIMARY KEY)')
+            legacyDb.close()
+
+            const upgraded = createRequestLogs({ saveDir: legacyDir })
+            upgraded.close()
+            const checkLegacy = new Database(legacyPath, { readonly: true })
+            try {
+                expect(checkLegacy.pragma('auto_vacuum', { simple: true })).toBe(2)
+            } finally {
+                checkLegacy.close()
+            }
+        } finally {
+            fs.rmSync(legacyDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+        }
     })
 })

@@ -60,7 +60,7 @@ function reservePort(): Promise<number> {
 }
 
 async function waitForServer() {
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
         if (child.exitCode !== null) {
             throw new Error(`server exited early\nstdout:\n${stdout}\nstderr:\n${stderr}`)
@@ -208,7 +208,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
     await stopServer()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
 

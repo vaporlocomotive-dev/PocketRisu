@@ -220,7 +220,10 @@ export class MCPClient{
         return { promise, cancel: cleanupFn }
     }
 
-    private recordSseIdDone(id: string | number) {
+    private recordSseIdDone(id: string | number | null | undefined) {
+        if (id === undefined || id === null || this.sseIdDone.has(id)) {
+            return
+        }
         if (this.sseIdDone.size >= MAX_SSE_ID_DONE) {
             const oldest = this.sseIdDone.values().next().value
             if (oldest !== undefined) {
@@ -297,7 +300,7 @@ export class MCPClient{
                         else{
                             try {
                                 const jsonData = JSON.parse(data) as JsonRPC|JsonPing
-                                if(this.sseIdDone.has(jsonData.id)){
+                                if(jsonData.id !== undefined && jsonData.id !== null && this.sseIdDone.has(jsonData.id)){
                                     continue
                                 }
 
@@ -684,8 +687,8 @@ export class MCPClient{
 
             const endpoint = connectedData.result?.endpoint
 
-            if(!endpoint){
-                throw new Error("Failed to get endpoint from MCP server")
+            if(typeof endpoint !== 'string' || !endpoint || /[\x00-\x1f\x7f]/.test(endpoint)){
+                throw new Error("Invalid endpoint URL from MCP server")
             }
 
             const baseUrl = validateMcpHttpUrl(this.url, 'MCP server')
@@ -783,7 +786,7 @@ export class MCPClient{
             throw new Error("RisuAI Terms of Service not accepted")
         }
 
-        const OauthDiscovery = new URL(this.url)
+        const OauthDiscovery = validateMcpHttpUrl(this.url, 'MCP server')
         OauthDiscovery.pathname = "/.well-known/oauth-authorization-server"
         const oauthResponse = await fetchNative(OauthDiscovery.toString(), {
             method: "GET",

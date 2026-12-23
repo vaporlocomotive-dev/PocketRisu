@@ -4095,11 +4095,40 @@ async fn db_stats_modules_route(State(state): State<Arc<AppState>>, headers: Hea
 }
 
 const CHUNK_GC_BATCH_SIZE: usize = 128;
+const CHUNK_GC_MAX_BATCH_SIZE: usize = 512;
+
+#[derive(serde::Deserialize, Default)]
+struct ChunkGcRequest {
+    #[serde(rename = "batchSize")]
+    batch_size: Option<f64>,
+}
+
+fn resolve_chunk_gc_batch_size(body: &[u8]) -> usize {
+    if body.is_empty() {
+        return CHUNK_GC_BATCH_SIZE;
+    }
+    let Ok(req) = serde_json::from_slice::<ChunkGcRequest>(body) else {
+        return CHUNK_GC_BATCH_SIZE;
+    };
+    match req.batch_size {
+        Some(n) if n.is_finite() => {
+            let floored = n.floor();
+            if floored < 1.0 {
+                1
+            } else if floored > CHUNK_GC_MAX_BATCH_SIZE as f64 {
+                CHUNK_GC_MAX_BATCH_SIZE
+            } else {
+                floored as usize
+            }
+        }
+        _ => CHUNK_GC_BATCH_SIZE,
+    }
+}
 
 /// Issue #139: reclaim orphan chunks (and stale manifests) without VACUUM.
 /// Each batch is a short transaction under a fresh patch_lock so ordinary saves
 /// can interleave between batches.
-async fn db_chunks_gc_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn db_chunks_gc_route(State(state): State<Arc<AppState>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
@@ -4110,6 +4139,7 @@ async fn db_chunks_gc_route(State(state): State<Arc<AppState>>, headers: HeaderM
     if let Some(resp) = import_gate(&state) {
         return resp;
     }
+    let batch_size = resolve_chunk_gc_batch_size(&body);
     let started = std::time::Instant::now();
 
     // Persist any debounced writes once before sweeping.
@@ -4134,7 +4164,7 @@ async fn db_chunks_gc_route(State(state): State<Arc<AppState>>, headers: HeaderM
             if let Some(resp) = import_gate(&batch_state) {
                 return Err(resp);
             }
-            batch_state.db.delete_stale_chunk_manifests_batch(CHUNK_GC_BATCH_SIZE)
+            batch_state.db.delete_stale_chunk_manifests_batch(batch_size)
                 .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
         }).await;
         let n = match batch {
@@ -4143,7 +4173,7 @@ async fn db_chunks_gc_route(State(state): State<Arc<AppState>>, headers: HeaderM
             Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         };
         manifests_deleted += n;
-        if n < CHUNK_GC_BATCH_SIZE {
+        if n < batch_size {
             break;
         }
         tokio::task::yield_now().await;
@@ -4160,7 +4190,7 @@ async fn db_chunks_gc_route(State(state): State<Arc<AppState>>, headers: HeaderM
             if let Some(resp) = import_gate(&batch_state) {
                 return Err(resp);
             }
-            batch_state.db.delete_orphan_chunks_batch(&batch_cursor, CHUNK_GC_BATCH_SIZE)
+            batch_state.db.delete_orphan_chunks_batch(&batch_cursor, batch_size)
                 .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
         }).await;
         let (next_cursor, deleted, bytes, has_more) = match batch {
@@ -7418,5 +7448,16 @@ mod tests {
             extract_migrate_zip_entries(&zip_bytes, 1024).expect_err("must reject empty hex set"),
             "No compatible hex files found in zip"
         );
+    }
+
+    #[test]
+    fn resolve_chunk_gc_batch_size_matches_node_clamping() {
+        assert_eq!(resolve_chunk_gc_batch_size(b""), CHUNK_GC_BATCH_SIZE);
+        assert_eq!(resolve_chunk_gc_batch_size(b"{}"), CHUNK_GC_BATCH_SIZE);
+        assert_eq!(resolve_chunk_gc_batch_size(b"not-json"), CHUNK_GC_BATCH_SIZE);
+        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":0}"#), 1);
+        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":-5}"#), 1);
+        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":42.9}"#), 42);
+        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":9999}"#), CHUNK_GC_MAX_BATCH_SIZE);
     }
 }

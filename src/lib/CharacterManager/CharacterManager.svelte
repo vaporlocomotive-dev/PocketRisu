@@ -116,8 +116,8 @@
         return null;
     }
 
-    async function loadCharStatsOnce() {
-        if (charStatsLoaded || charStatsLoading) return;
+    async function loadCharStats(force = false) {
+        if ((!force && charStatsLoaded) || charStatsLoading) return;
         charStatsLoading = true;
         try {
             const res = await forageStorage.authenticatedFetch('/api/db/stats/characters');
@@ -144,7 +144,8 @@
         try {
             draftChaIds = await getDraftCharacterIds();
         } catch {
-            draftChaIds = new Set();
+            // Fail closed on transient draft lookup errors: preserve existing draft badges
+            // rather than clearing them; server archive-batch still enforces respectGuards.
         }
     }
 
@@ -155,10 +156,10 @@
 
     $effect(() => {
         if (inactiveDays > 0) {
-            void loadCharStatsOnce();
+            void loadCharStats(true);
             void refreshDraftChaIds();
         } else if (sort === 'size') {
-            void loadCharStatsOnce();
+            void loadCharStats(false);
         }
     });
 
@@ -238,11 +239,13 @@
     async function deactivate(entry: ManagerEntry) {
         if (entry.index < 0) return;
         await archiveCharacter(entry.index);
+        if (charStatsLoaded) void loadCharStats(true);
     }
 
     async function activate(entry: ManagerEntry) {
         try {
             await activateCharacter(entry.chaId);
+            if (charStatsLoaded) void loadCharStats(true);
         } catch (error) {
             alertError(language.activateCharacterFailed + (error instanceof Error ? error.message : String(error)));
         }

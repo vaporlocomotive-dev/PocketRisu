@@ -319,4 +319,67 @@ describe('MCPClient hardening', () => {
         expect(ac.signal.aborted).toBe(true)
         expect(cancelled).toBe(true)
     })
+
+    test('connectSSE delivers multiple JSON-RPC notifications without recording undefined in sseIdDone', async () => {
+        const client = new MCPClient('https://mcp.example.com/sse')
+        const received: any[] = []
+        const handler = (ev: Event) => {
+            const detail = (ev as CustomEvent).detail
+            if (detail?.mcpClientObjectId === client.mcpClientObjectId) {
+                received.push(detail.data)
+            }
+        }
+        document.addEventListener('mcp-sse', handler)
+
+        try {
+            const payload =
+                'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"seq":1}}\n\n' +
+                'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"seq":2}}\n\n' +
+                'data: {"jsonrpc":"2.0","id":"req-1","result":{"ok":1}}\n\n' +
+                'data: {"jsonrpc":"2.0","id":"req-1","result":{"ok":2}}\n\n'
+            const encoder = new TextEncoder()
+            const stream = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encoder.encode(payload))
+                    controller.close()
+                },
+            })
+
+            await client.connectSSE(stream)
+            expect(received).toHaveLength(3)
+            expect(received[0].params.seq).toBe(1)
+            expect(received[1].params.seq).toBe(2)
+            expect(received[2].id).toBe('req-1')
+        } finally {
+            document.removeEventListener('mcp-sse', handler)
+            client.destroy()
+        }
+    })
+
+    test('handshake rejects control-character SSE endpoint and oauthLogin validates server URL', async () => {
+        const client = new MCPClient('https://mcp.example.com/sse')
+        fetchNative.mockImplementation(async (url: string, init?: any) => {
+            if (init?.method === 'POST') {
+                return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } })
+            }
+            const encoder = new TextEncoder()
+            const stream = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encoder.encode('event: endpoint\ndata: /rpc\t/bad\n\n'))
+                    controller.close()
+                },
+            })
+            return new Response(stream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+            })
+        })
+
+        await expect(client.handshake()).rejects.toThrow(/Invalid endpoint URL from MCP server/)
+        client.destroy()
+
+        const badClient = new MCPClient('javascript:alert(1)')
+        alertTOS.mockResolvedValueOnce(true)
+        await expect(badClient.oauthLogin()).rejects.toThrow(/Disallowed MCP server URL scheme/)
+    })
 })
