@@ -107,10 +107,13 @@ class MainActivity : TauriActivity() {
     activeWebView = webView
     hardenWebViewSettings(webView.settings)
     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+      // Android WebView's allowedOriginRules does not support port wildcards (e.g. ":*"),
+      // and the loopback bridge binds a dynamic per-backend port. Use "*" here and enforce
+      // main-frame + loopback http sourceOrigin strictly inside the listener callback.
       WebViewCompat.addWebMessageListener(
         webView,
         "__PocketRisuAndroid",
-        setOf("http://127.0.0.1:*", "http://localhost:*"),
+        setOf("*"),
       ) { _, message, sourceOrigin, isMainFrame, _ ->
         if (!isMainFrame) return@addWebMessageListener
         val originUrl = parseHttpUrl(sourceOrigin.toString()) ?: return@addWebMessageListener
