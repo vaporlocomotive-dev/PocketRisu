@@ -111,4 +111,28 @@ describe('openURL protocol allowlist', () => {
         }
         expect(openSpy).not.toHaveBeenCalled()
     })
+
+    it('delegates allowed URLs to Android bridge when present and falls back to window.open otherwise', () => {
+        const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
+        const bridgeSpy = vi.fn((url: string) => url.startsWith('https://'))
+        ;(globalThis as any).__PocketRisuAndroid = { openExternalUrl: bridgeSpy }
+
+        try {
+            openURL('https://github.com/PocketRisu/PocketRisu')
+            expect(bridgeSpy).toHaveBeenCalledWith('https://github.com/PocketRisu/PocketRisu')
+            expect(openSpy).not.toHaveBeenCalled()
+
+            openURL('mailto:contact@pocketrisu.com')
+            expect(bridgeSpy).toHaveBeenCalledWith('mailto:contact@pocketrisu.com')
+            expect(openSpy).toHaveBeenCalledWith('mailto:contact@pocketrisu.com', '_blank', 'noopener,noreferrer')
+
+            bridgeSpy.mockClear()
+            openSpy.mockClear()
+            openURL('javascript:alert(1)')
+            expect(bridgeSpy).not.toHaveBeenCalled()
+            expect(openSpy).not.toHaveBeenCalled()
+        } finally {
+            delete (globalThis as any).__PocketRisuAndroid
+        }
+    })
 })

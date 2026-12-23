@@ -1,7 +1,9 @@
 package com.pocketrisu.app
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.MediaScannerConnection
@@ -12,6 +14,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -102,6 +105,7 @@ class MainActivity : TauriActivity() {
     super.onWebViewCreate(webView)
     activeWebView = webView
     hardenWebViewSettings(webView.settings)
+    webView.addJavascriptInterface(AndroidExternalUrlBridge(), "__PocketRisuAndroid")
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
       val pageUrl = webView.url ?: activeWebView?.url
       // Only the active loopback bridge origin may download: the cookie jar is
@@ -248,6 +252,32 @@ class MainActivity : TauriActivity() {
     MediaScannerConnection.scanFile(applicationContext, arrayOf(target.path), arrayOf(mimeType), null)
   }
 
+  private inner class AndroidExternalUrlBridge {
+    @JavascriptInterface
+    fun openExternalUrl(url: String?): Boolean {
+      if (!isAllowedExternalUrl(url)) return false
+      val safeUrl = url!!.trim()
+      runOnUiThread {
+        val currentPage = parseHttpUrl(activeWebView?.url) ?: return@runOnUiThread
+        if (!currentPage.protocol.equals("http", ignoreCase = true) || !isLoopbackHost(currentPage.host)) {
+          return@runOnUiThread
+        }
+        try {
+          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (safeUrl.startsWith("http://", ignoreCase = true) || safeUrl.startsWith("https://", ignoreCase = true)) {
+              addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+          }
+          startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+          Toast.makeText(applicationContext, "No app available to open this link", Toast.LENGTH_SHORT).show()
+        }
+      }
+      return true
+    }
+  }
+
   private fun resolveDownloadFileName(
     url: String,
     contentDisposition: String?,
@@ -285,6 +315,28 @@ internal const val MAX_STAGED_DOWNLOAD_BYTES: Long = 256L * 1024L * 1024L
 internal const val MAX_BACKEND_DOWNLOAD_BYTES: Long = 2L * 1024L * 1024L * 1024L
 internal const val MAX_DOWNLOAD_FILENAME_BYTES: Int = 180
 internal const val MAX_PRESERVED_EXT_BYTES: Int = 32
+internal const val MAX_EXTERNAL_URL_LEN: Int = 4096
+
+internal fun isAllowedExternalUrl(raw: String?): Boolean {
+  if (raw.isNullOrEmpty() || raw.toByteArray(Charsets.UTF_8).size > MAX_EXTERNAL_URL_LEN) {
+    return false
+  }
+  if (raw.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() || it == '\\' || it == '"' || it == '\'' || it == '`' }) {
+    return false
+  }
+  if (raw.startsWith("http:///", ignoreCase = true) || raw.startsWith("https:///", ignoreCase = true)) {
+    return false
+  }
+  if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+    return parseHttpUrl(raw) != null
+  }
+  if (raw.startsWith("mailto:", ignoreCase = true)) {
+    if (raw.startsWith("mailto://", ignoreCase = true)) return false
+    val addressPart = raw.substring(7).substringBefore('?').substringBefore('#').trim()
+    return addressPart.isNotEmpty() && addressPart.contains('@')
+  }
+  return false
+}
 
 internal fun parseHttpUrl(raw: String?): URL? {
   if (raw.isNullOrBlank()) return null

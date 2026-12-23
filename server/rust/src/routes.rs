@@ -4236,6 +4236,7 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     }
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
         let _guard = _session_guard;
         let _patch_guard = state2.patch_lock.blocking_lock();
         if let Some(resp) = import_gate(&state2) {
@@ -4256,8 +4257,12 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
         let result = state.db.with(|c| c.execute("VACUUM", []));
         let _ = state.db.with(|c| c.execute("PRAGMA temp_store = MEMORY", []));
         let _ = state.db.checkpoint_wal();
+        if let Err(err) = result {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, &format!("VACUUM failed: {err}"));
+        }
         let post = stat_size(&state.save_dir.join("risuai.db"));
-        Json(json!({ "ok": result.is_ok(), "preDbSize": pre, "postDbSize": post, "reclaimed": (pre - post).max(0), "chunksReclaimed": chunks_reclaimed })).into_response()
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Json(json!({ "ok": true, "preDbSize": pre, "postDbSize": post, "reclaimed": (pre - post).max(0), "chunksReclaimed": chunks_reclaimed, "elapsedMs": elapsed_ms })).into_response()
     })
     .await;
     res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
@@ -4277,6 +4282,7 @@ async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: He
     }
     let state2 = state.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
         let _guard = _session_guard;
         let _patch_guard = state2.patch_lock.blocking_lock();
         if let Some(resp) = import_gate(&state2) {
@@ -4290,7 +4296,8 @@ async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: He
         }
         let _ = state.db.checkpoint_wal();
         let post = stat_size(&wal);
-        Json(json!({ "ok": true, "preWalSize": pre, "postWalSize": post, "reclaimed": (pre - post).max(0) })).into_response()
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Json(json!({ "ok": true, "preWalSize": pre, "postWalSize": post, "reclaimed": (pre - post).max(0), "elapsedMs": elapsed_ms })).into_response()
     })
     .await;
     res.unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
@@ -4661,7 +4668,12 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
             return Err(err_json(StatusCode::BAD_REQUEST, "Path is not writable"));
         }
         let resolved_str = resolved.to_string_lossy().to_string();
-        let _ = state2.db.kv_set(BACKUP_PATH_CONFIG_KEY, resolved_str.as_bytes());
+        if let Err(err) = state2.db.kv_set(BACKUP_PATH_CONFIG_KEY, resolved_str.as_bytes()) {
+            return Err(err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Failed to persist backup path config: {err}"),
+            ));
+        }
         // server.cjs writeBackupPathMarker: plaintext marker the updater reads.
         let _ = std::fs::write(state2.save_dir.join("__backup_path"), &resolved_str);
         Ok((resolved, resolved_str))
@@ -4882,7 +4894,12 @@ async fn inlay_path_put_inner(
         let Ok(marker_path) = path_guard::resolve_path_inside_dir(&resolved, inlay::INLAY_MIGRATION_MARKER) else {
             return Err(err_json(StatusCode::BAD_REQUEST, "Invalid inlay path"));
         };
-        let _ = std::fs::write(marker_path, format!("{}", now_ms()).as_bytes());
+        if let Err(err) = std::fs::write(&marker_path, format!("{}", now_ms()).as_bytes()) {
+            return Err(err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Failed to write inlay migration marker: {err}"),
+            ));
+        }
         let resolved_str = resolved.to_string_lossy().to_string();
         if is_default {
             if let Err(err) = state2.db.kv_del(INLAY_PATH_CONFIG_KEY) {
