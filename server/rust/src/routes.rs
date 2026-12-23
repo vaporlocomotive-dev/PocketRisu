@@ -4111,7 +4111,7 @@ fn resolve_chunk_gc_batch_size(body: &[u8]) -> usize {
         return CHUNK_GC_BATCH_SIZE;
     };
     match req.batch_size {
-        Some(n) if n.is_finite() => {
+        Some(n) if n.is_finite() && n > 0.0 => {
             let floored = n.floor();
             if floored < 1.0 {
                 1
@@ -7455,8 +7455,9 @@ mod tests {
         assert_eq!(resolve_chunk_gc_batch_size(b""), CHUNK_GC_BATCH_SIZE);
         assert_eq!(resolve_chunk_gc_batch_size(b"{}"), CHUNK_GC_BATCH_SIZE);
         assert_eq!(resolve_chunk_gc_batch_size(b"not-json"), CHUNK_GC_BATCH_SIZE);
-        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":0}"#), 1);
-        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":-5}"#), 1);
+        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":0}"#), CHUNK_GC_BATCH_SIZE);
+        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":-5}"#), CHUNK_GC_BATCH_SIZE);
+        assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":0.5}"#), 1);
         assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":42.9}"#), 42);
         assert_eq!(resolve_chunk_gc_batch_size(br#"{"batchSize":9999}"#), CHUNK_GC_MAX_BATCH_SIZE);
     }

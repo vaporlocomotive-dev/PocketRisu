@@ -350,6 +350,7 @@ describe('MCPClient hardening', () => {
             expect(received[0].params.seq).toBe(1)
             expect(received[1].params.seq).toBe(2)
             expect(received[2].id).toBe('req-1')
+            expect(received[2].result.ok).toBe(1)
         } finally {
             document.removeEventListener('mcp-sse', handler)
             client.destroy()
@@ -375,8 +376,12 @@ describe('MCPClient hardening', () => {
             })
         })
 
-        await expect(client.handshake()).rejects.toThrow(/Invalid endpoint URL from MCP server/)
-        client.destroy()
+        try {
+            await expect(client.handshake()).rejects.toThrow(/Invalid endpoint URL from MCP server/)
+        } finally {
+            client.destroy()
+            fetchNative.mockReset()
+        }
 
         const badClient = new MCPClient('javascript:alert(1)')
         alertTOS.mockResolvedValueOnce(true)

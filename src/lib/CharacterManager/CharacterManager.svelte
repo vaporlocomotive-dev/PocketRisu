@@ -116,23 +116,32 @@
         return null;
     }
 
+    let charStatsNeedsRefresh = false;
+
     async function loadCharStats(force = false) {
-        if ((!force && charStatsLoaded) || charStatsLoading) return;
+        if (charStatsLoading) {
+            if (force) charStatsNeedsRefresh = true;
+            return;
+        }
+        if (!force && charStatsLoaded) return;
         charStatsLoading = true;
         try {
-            const res = await forageStorage.authenticatedFetch('/api/db/stats/characters');
-            if (!res.ok) return;
-            const json = await res.json();
-            const next = new Map<string, CharStatsHint>();
-            for (const c of Array.isArray(json?.characters) ? json.characters : []) {
-                if (typeof c?.chaId !== 'string') continue;
-                next.set(c.chaId, {
-                    totalBytes: typeof c.totalBytes === 'number' && Number.isFinite(c.totalBytes) ? c.totalBytes : 0,
-                    lastActivity: typeof c.lastActivity === 'number' && Number.isFinite(c.lastActivity) ? c.lastActivity : 0,
-                });
-            }
-            charStatsMap = next;
-            charStatsLoaded = true;
+            do {
+                charStatsNeedsRefresh = false;
+                const res = await forageStorage.authenticatedFetch('/api/db/stats/characters');
+                if (!res.ok) continue;
+                const json = await res.json();
+                const next = new Map<string, CharStatsHint>();
+                for (const c of Array.isArray(json?.characters) ? json.characters : []) {
+                    if (typeof c?.chaId !== 'string') continue;
+                    next.set(c.chaId, {
+                        totalBytes: typeof c.totalBytes === 'number' && Number.isFinite(c.totalBytes) ? c.totalBytes : 0,
+                        lastActivity: typeof c.lastActivity === 'number' && Number.isFinite(c.lastActivity) ? c.lastActivity : 0,
+                    });
+                }
+                charStatsMap = next;
+                charStatsLoaded = true;
+            } while (charStatsNeedsRefresh);
         } catch {
             // Non-fatal: keep local character estimates if server stats are unavailable.
         } finally {
