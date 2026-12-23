@@ -263,16 +263,22 @@ function createRequestLogs(opts = {}) {
             try { if (fs.existsSync(p) && !fs.lstatSync(p).isSymbolicLink()) fs.chmodSync(p, 0o600); } catch {}
         }
     }
+    // Rotation and "clear all" delete a lot at once. Without incremental vacuum
+    // the pages are freed inside the file but never returned to the filesystem,
+    // so the DB only ever grows on disk. auto_vacuum must be configured before
+    // WAL initializes on a new DB, and existing NONE DBs need a one-time VACUUM.
+    db.pragma('busy_timeout = 5000');
+    if (db.pragma('auto_vacuum', { simple: true }) !== 2) {
+        db.pragma('auto_vacuum = INCREMENTAL');
+        if (db.pragma('page_count', { simple: true }) > 0) {
+            try { db.exec('VACUUM'); } catch { /* best effort on existing DB */ }
+        }
+    }
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
-    db.pragma('busy_timeout = 5000');
     // A rotation DELETE can span the whole byte budget in one transaction; without
     // a limit the -wal file stays at that peak forever (same reasoning as db.cjs).
     db.pragma('journal_size_limit = 67108864');
-    // Rotation and "clear all" delete a lot at once. Without incremental vacuum
-    // the pages are freed inside the file but never returned to the filesystem,
-    // so the DB only ever grows on disk.
-    db.pragma('auto_vacuum = INCREMENTAL');
 
     const maxTotalBytes = opts.maxTotalBytes ?? MAX_TOTAL_BYTES;
     const maxPluginBytes = opts.maxPluginBytes ?? MAX_PLUGIN_BYTES;
@@ -444,6 +450,7 @@ function createRequestLogs(opts = {}) {
     // reclaim never blocks the process the way a full VACUUM would.
     function reclaimFreePages() {
         try { db.pragma('incremental_vacuum'); } catch { /* best effort */ }
+        try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* best effort */ }
     }
 
     function rotateNow() {

@@ -8791,11 +8791,11 @@ app.post('/api/characters/archive-batch', async (req, res, next) => {
                     results.push({ chaId, ok: false, code: 'ARCHIVE_PINNED', error: 'Character is pinned' });
                     continue;
                 }
-                if (respectGuards && kvList(`drafts/${chaId}/`).length > 0) {
-                    results.push({ chaId, ok: false, code: 'ARCHIVE_HAS_DRAFT', error: 'Character has an unsent draft' });
-                    continue;
-                }
                 try {
+                    if (respectGuards && kvList(`drafts/${chaId}/`).length > 0) {
+                        results.push({ chaId, ok: false, code: 'ARCHIVE_HAS_DRAFT', error: 'Character has an unsent draft' });
+                        continue;
+                    }
                     const { status: _status, ...result } = await writeArchiveRow(db, chaId, { acceptLostChats });
                     results.push({ chaId, ...result });
                 } catch (error) {

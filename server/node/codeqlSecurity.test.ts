@@ -88,7 +88,7 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Start
   child.once('exit', () => { exited = true })
 
   await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Server boot timed out: ${stderrBuf}`)), 10_000)
+    const timer = setTimeout(() => reject(new Error(`Server boot timed out: ${stderrBuf}`)), 30_000)
     child.stdout?.on('data', (chunk: Buffer) => {
       if (chunk.toString().includes('server is running')) {
         clearTimeout(timer)

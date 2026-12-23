@@ -116,23 +116,32 @@
         return null;
     }
 
-    async function loadCharStatsOnce() {
-        if (charStatsLoaded || charStatsLoading) return;
+    let charStatsNeedsRefresh = false;
+
+    async function loadCharStats(force = false) {
+        if (charStatsLoading) {
+            if (force) charStatsNeedsRefresh = true;
+            return;
+        }
+        if (!force && charStatsLoaded) return;
         charStatsLoading = true;
         try {
-            const res = await forageStorage.authenticatedFetch('/api/db/stats/characters');
-            if (!res.ok) return;
-            const json = await res.json();
-            const next = new Map<string, CharStatsHint>();
-            for (const c of Array.isArray(json?.characters) ? json.characters : []) {
-                if (typeof c?.chaId !== 'string') continue;
-                next.set(c.chaId, {
-                    totalBytes: typeof c.totalBytes === 'number' && Number.isFinite(c.totalBytes) ? c.totalBytes : 0,
-                    lastActivity: typeof c.lastActivity === 'number' && Number.isFinite(c.lastActivity) ? c.lastActivity : 0,
-                });
-            }
-            charStatsMap = next;
-            charStatsLoaded = true;
+            do {
+                charStatsNeedsRefresh = false;
+                const res = await forageStorage.authenticatedFetch('/api/db/stats/characters');
+                if (!res.ok) continue;
+                const json = await res.json();
+                const next = new Map<string, CharStatsHint>();
+                for (const c of Array.isArray(json?.characters) ? json.characters : []) {
+                    if (typeof c?.chaId !== 'string') continue;
+                    next.set(c.chaId, {
+                        totalBytes: typeof c.totalBytes === 'number' && Number.isFinite(c.totalBytes) ? c.totalBytes : 0,
+                        lastActivity: typeof c.lastActivity === 'number' && Number.isFinite(c.lastActivity) ? c.lastActivity : 0,
+                    });
+                }
+                charStatsMap = next;
+                charStatsLoaded = true;
+            } while (charStatsNeedsRefresh);
         } catch {
             // Non-fatal: keep local character estimates if server stats are unavailable.
         } finally {
@@ -144,7 +153,8 @@
         try {
             draftChaIds = await getDraftCharacterIds();
         } catch {
-            draftChaIds = new Set();
+            // Fail closed on transient draft lookup errors: preserve existing draft badges
+            // rather than clearing them; server archive-batch still enforces respectGuards.
         }
     }
 
@@ -155,10 +165,10 @@
 
     $effect(() => {
         if (inactiveDays > 0) {
-            void loadCharStatsOnce();
+            void loadCharStats(true);
             void refreshDraftChaIds();
         } else if (sort === 'size') {
-            void loadCharStatsOnce();
+            void loadCharStats(false);
         }
     });
 
@@ -238,11 +248,13 @@
     async function deactivate(entry: ManagerEntry) {
         if (entry.index < 0) return;
         await archiveCharacter(entry.index);
+        if (charStatsLoaded) void loadCharStats(true);
     }
 
     async function activate(entry: ManagerEntry) {
         try {
             await activateCharacter(entry.chaId);
+            if (charStatsLoaded) void loadCharStats(true);
         } catch (error) {
             alertError(language.activateCharacterFailed + (error instanceof Error ? error.message : String(error)));
         }

@@ -100,9 +100,10 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     .status-box.err {{ border-color: rgba(248, 113, 113, 0.45); background: var(--err-bg); }}
     .status-row {{
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 4px 8px;
       margin-bottom: 6px;
     }}
     .badge {{
@@ -117,6 +118,9 @@ pub fn render_setup_page(app_version: &str, csp_nonce: &str) -> String {
     .meta {{
       font-size: 0.8rem;
       color: var(--muted);
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }}
     .detail {{
       margin: 0;
@@ -564,5 +568,7 @@ mod tests {
         assert!(html.contains("parsed.protocol === 'http:'"));
         assert!(html.contains("parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost'"));
         assert!(!html.contains("innerHTML"));
+        assert!(html.contains("flex-wrap: wrap;"));
+        assert!(html.contains("overflow-wrap: anywhere;"));
     }
 }
