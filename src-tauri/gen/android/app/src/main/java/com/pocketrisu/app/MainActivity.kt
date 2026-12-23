@@ -14,7 +14,6 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.view.View
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -26,6 +25,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -105,7 +106,35 @@ class MainActivity : TauriActivity() {
     super.onWebViewCreate(webView)
     activeWebView = webView
     hardenWebViewSettings(webView.settings)
-    webView.addJavascriptInterface(AndroidExternalUrlBridge(), "__PocketRisuAndroid")
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+      WebViewCompat.addWebMessageListener(
+        webView,
+        "__PocketRisuAndroid",
+        setOf("http://127.0.0.1:*", "http://localhost:*"),
+      ) { _, message, sourceOrigin, isMainFrame, _ ->
+        if (!isMainFrame) return@addWebMessageListener
+        val originUrl = parseHttpUrl(sourceOrigin.toString()) ?: return@addWebMessageListener
+        if (!originUrl.protocol.equals("http", ignoreCase = true) || !isLoopbackHost(originUrl.host)) {
+          return@addWebMessageListener
+        }
+        val target = message.data
+        if (!isAllowedExternalUrl(target)) return@addWebMessageListener
+        val safeUrl = target!!.trim()
+        try {
+          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (safeUrl.startsWith("http://", ignoreCase = true) || safeUrl.startsWith("https://", ignoreCase = true)) {
+              addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+          }
+          startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+          Toast.makeText(applicationContext, "No app available to open this link", Toast.LENGTH_SHORT).show()
+        } catch (_: SecurityException) {
+          Toast.makeText(applicationContext, "Unable to open this link", Toast.LENGTH_SHORT).show()
+        }
+      }
+    }
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
       val pageUrl = webView.url ?: activeWebView?.url
       // Only the active loopback bridge origin may download: the cookie jar is
@@ -252,32 +281,6 @@ class MainActivity : TauriActivity() {
     MediaScannerConnection.scanFile(applicationContext, arrayOf(target.path), arrayOf(mimeType), null)
   }
 
-  private inner class AndroidExternalUrlBridge {
-    @JavascriptInterface
-    fun openExternalUrl(url: String?): Boolean {
-      if (!isAllowedExternalUrl(url)) return false
-      val safeUrl = url!!.trim()
-      runOnUiThread {
-        val currentPage = parseHttpUrl(activeWebView?.url) ?: return@runOnUiThread
-        if (!currentPage.protocol.equals("http", ignoreCase = true) || !isLoopbackHost(currentPage.host)) {
-          return@runOnUiThread
-        }
-        try {
-          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (safeUrl.startsWith("http://", ignoreCase = true) || safeUrl.startsWith("https://", ignoreCase = true)) {
-              addCategory(Intent.CATEGORY_BROWSABLE)
-            }
-          }
-          startActivity(intent)
-        } catch (_: ActivityNotFoundException) {
-          Toast.makeText(applicationContext, "No app available to open this link", Toast.LENGTH_SHORT).show()
-        }
-      }
-      return true
-    }
-  }
-
   private fun resolveDownloadFileName(
     url: String,
     contentDisposition: String?,
@@ -331,8 +334,9 @@ internal fun isAllowedExternalUrl(raw: String?): Boolean {
     return parseHttpUrl(raw) != null
   }
   if (raw.startsWith("mailto:", ignoreCase = true)) {
-    if (raw.startsWith("mailto://", ignoreCase = true)) return false
-    val addressPart = raw.substring(7).substringBefore('?').substringBefore('#').trim()
+    val rest = raw.substring(7)
+    if (rest.startsWith("/")) return false
+    val addressPart = rest.substringBefore('?').substringBefore('#').trim()
     return addressPart.isNotEmpty() && addressPart.contains('@')
   }
   return false

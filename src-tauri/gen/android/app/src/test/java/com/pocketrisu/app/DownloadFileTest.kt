@@ -341,6 +341,7 @@ class DownloadFileTest {
     assertFalse(isAllowedExternalUrl("https://example.com/\"q\""))
     assertFalse(isAllowedExternalUrl("https://example.com/\r\nbad"))
     assertFalse(isAllowedExternalUrl("mailto:"))
+    assertFalse(isAllowedExternalUrl("mailto:/foo@bar.com"))
     assertFalse(isAllowedExternalUrl("mailto://evil.example"))
     assertFalse(isAllowedExternalUrl("mailto:not-an-email"))
     assertFalse(isAllowedExternalUrl("https://example.com/${"a".repeat(MAX_EXTERNAL_URL_LEN)}"))
