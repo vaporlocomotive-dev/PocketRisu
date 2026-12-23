@@ -6738,6 +6738,11 @@ app.get('/api/backup/export/settings-estimate', async (req, res, next) => {
 
 app.get('/api/backup/export', async (req, res, next) => {
     if(!await checkBackupDownloadAuth(req, res)){ return; }
+    const busy = storageBusyMessage();
+    if (busy) {
+        res.status(409).json({ error: busy });
+        return;
+    }
     try {
         // ?target=upstream excludes NodeOnly-only inlay namespaces (inlay/,
         // inlay_sidecar/, inlay_meta/). Their entry names contain a slash,
@@ -6872,12 +6877,15 @@ app.get('/api/backup/export', async (req, res, next) => {
                     ? entry.buffer
                     : await fs.readFile(entry.sourcePath);
             if (closed) break;
-            if (value) {
-                const ok = res.write(encodeBackupEntry(entry.backupName, value));
-                if (!ok) {
-                    await waitForDrain();
-                    if (closed) break;
-                }
+            if (!value || value.length !== entry.size) {
+                logger.error(`[Backup] Export entry changed during stream: ${entry.backupName} (expected ${entry.size}, got ${value ? value.length : 0})`);
+                res.destroy(new Error(`Backup entry changed during export: ${entry.backupName}`));
+                return;
+            }
+            const ok = res.write(encodeBackupEntry(entry.backupName, value));
+            if (!ok) {
+                await waitForDrain();
+                if (closed) break;
             }
         }
 
@@ -7366,25 +7374,33 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
         res.flushHeaders();
 
         let lastProgressWrite = 0;
-        const { createReadStream } = require('fs');
-        const stream = createReadStream(filePath, { highWaterMark: 256 * 1024 });
-        const result = await importBackupFromSource(stream, {
-            totalBytes: fileStat.size,
-            onProgress: (received, total) => {
-                const now = Date.now();
-                if (now - lastProgressWrite < 200) return;
-                lastProgressWrite = now;
-                res.write(JSON.stringify({ type: 'progress', bytes: received, totalBytes: total }) + '\n');
-            },
-        });
-        res.write(JSON.stringify({
-            type: 'done',
-            ok: true,
-            assetsRestored: result.assetsRestored,
-            coldStorageFailed: result.coldStorageFailed,
-            pluginStorageColdFailed: result.pluginStorageColdFailed,
-        }) + '\n');
-        res.end();
+        const heartbeat = setInterval(() => {
+            if (res.writableEnded || res.destroyed) return;
+            try { res.write('{"type":"heartbeat"}\n'); } catch (_) {}
+        }, BACKUP_NDJSON_HEARTBEAT_MS);
+        try {
+            const { createReadStream } = require('fs');
+            const stream = createReadStream(filePath, { highWaterMark: 256 * 1024 });
+            const result = await importBackupFromSource(stream, {
+                totalBytes: fileStat.size,
+                onProgress: (received, total) => {
+                    const now = Date.now();
+                    if (now - lastProgressWrite < 200) return;
+                    lastProgressWrite = now;
+                    res.write(JSON.stringify({ type: 'progress', bytes: received, totalBytes: total }) + '\n');
+                },
+            });
+            res.write(JSON.stringify({
+                type: 'done',
+                ok: true,
+                assetsRestored: result.assetsRestored,
+                coldStorageFailed: result.coldStorageFailed,
+                pluginStorageColdFailed: result.pluginStorageColdFailed,
+            }) + '\n');
+            res.end();
+        } finally {
+            clearInterval(heartbeat);
+        }
     } catch (error) {
         if (!res.headersSent) {
             next(error);

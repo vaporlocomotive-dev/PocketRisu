@@ -318,4 +318,32 @@ class DownloadFileTest {
     // Ensure valid UTF-16 surrogates (no unpaired high/low surrogates)
     assertEquals(sanitizedEmoji, String(sanitizedEmoji.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
   }
+
+  @Test fun validatesAllowedExternalUrlsForAndroidBridge() {
+    assertTrue(isAllowedExternalUrl("https://github.com/PocketRisu/PocketRisu"))
+    assertTrue(isAllowedExternalUrl("http://127.0.0.1:6001/setup"))
+    assertTrue(isAllowedExternalUrl("mailto:contact@pocketrisu.com"))
+    assertTrue(isAllowedExternalUrl("mailto:contact@pocketrisu.com?subject=hello"))
+
+    assertFalse(isAllowedExternalUrl(null))
+    assertFalse(isAllowedExternalUrl(""))
+    assertFalse(isAllowedExternalUrl("javascript:alert(1)"))
+    assertFalse(isAllowedExternalUrl("file:///etc/passwd"))
+    assertFalse(isAllowedExternalUrl("intent://scan/#Intent;scheme=zxing;end"))
+    assertFalse(isAllowedExternalUrl("content://media/external/downloads/1"))
+    assertFalse(isAllowedExternalUrl("data:text/html,<script>alert(1)</script>"))
+    assertFalse(isAllowedExternalUrl("http:///no-host"))
+    assertFalse(isAllowedExternalUrl("https:///no-host"))
+    assertFalse(isAllowedExternalUrl("https://user:pass@example.com/"))
+    assertFalse(isAllowedExternalUrl("https://example.com:0/"))
+    assertFalse(isAllowedExternalUrl("https://example.com/a b"))
+    assertFalse(isAllowedExternalUrl("https://example.com/a\\b"))
+    assertFalse(isAllowedExternalUrl("https://example.com/\"q\""))
+    assertFalse(isAllowedExternalUrl("https://example.com/\r\nbad"))
+    assertFalse(isAllowedExternalUrl("mailto:"))
+    assertFalse(isAllowedExternalUrl("mailto:/foo@bar.com"))
+    assertFalse(isAllowedExternalUrl("mailto://evil.example"))
+    assertFalse(isAllowedExternalUrl("mailto:not-an-email"))
+    assertFalse(isAllowedExternalUrl("https://example.com/${"a".repeat(MAX_EXTERNAL_URL_LEN)}"))
+  }
 }

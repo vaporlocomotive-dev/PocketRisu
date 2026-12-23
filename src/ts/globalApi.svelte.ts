@@ -2471,6 +2471,11 @@ export function openURL(url: string) {
         if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:' && parsed.protocol !== 'mailto:') {
             return
         }
+        const androidBridge = (globalThis as { __PocketRisuAndroid?: { postMessage?: (target: string) => void } }).__PocketRisuAndroid
+        if (typeof androidBridge?.postMessage === 'function') {
+            androidBridge.postMessage(parsed.href)
+            return
+        }
         window.open(parsed.href, "_blank", "noopener,noreferrer")
     } catch {
         // Ignore malformed or relative URLs
