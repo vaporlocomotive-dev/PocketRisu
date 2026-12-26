@@ -98,11 +98,13 @@ export async function executeSelfUpdate(): Promise<void> {
         const decoder = new TextDecoder()
         let buf = ''
         let done = false
+        let lastStep: SelfUpdateProgress['step'] | null = null
 
         const processLine = (line: string) => {
             if (!line.trim()) return
             try {
                 const progress: SelfUpdateProgress = JSON.parse(line)
+                lastStep = progress.step
                 set(progress)
                 if (progress.step === 'error') throw new Error(progress.message)
             } catch (e) {
@@ -125,7 +127,9 @@ export async function executeSelfUpdate(): Promise<void> {
             }
             buf += decoder.decode()
             if (buf.trim()) {
-                processLine(buf)
+                for (const line of buf.split('\n')) {
+                    processLine(line)
+                }
             }
         } finally {
             if (!done) {
@@ -133,6 +137,9 @@ export async function executeSelfUpdate(): Promise<void> {
             }
             reader.releaseLock()
         }
+
+        // Server answered "Already up to date." without restarting.
+        if (lastStep === 'done') return
 
         // Server is restarting — poll until the new version is actually running
         set({ step: 'reconnecting', progress: null, message: 'Waiting for server to restart...' })

@@ -395,7 +395,7 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
             return
         }
         
-        for(let i = 0; i < split.length; i++){
+        for(let i = 0; i < Math.min(split.length, currentChunk.resolvers.length); i++){
             console.log(split[i])
             currentChunk.resolvers[i](split[i])
         }

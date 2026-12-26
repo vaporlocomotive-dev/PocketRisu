@@ -407,7 +407,7 @@ function getSafeCharacterName(name: unknown, fallbackId: string, index: number):
 // ── Public API ──
 
 export async function postInlayAsset(img: { name: string, data: Uint8Array }) {
-    const extention = img.name.split('.').at(-1)
+    const extention = img.name.split('.').at(-1)?.toLowerCase() ?? ''
     if (inlayImageExts.includes(extention)) {
         const src = URL.createObjectURL(new Blob([asBuffer(img.data)], { type: `image/${extention}` }))
         try {
@@ -480,6 +480,10 @@ export async function writeInlayImage(imgObj: HTMLImageElement, arg: { name?: st
             imgObj.onload = null
             imgObj.onerror = prevOnError
             finishDraw()
+        } else if (imgObj.complete && (imgObj.currentSrc || imgObj.src) && imgObj.naturalWidth === 0) {
+            imgObj.onload = null
+            imgObj.onerror = prevOnError
+            reject(new Error('Failed to decode inlay image'))
         }
     })
     const db = getDatabase()
