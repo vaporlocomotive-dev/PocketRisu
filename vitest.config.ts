@@ -18,6 +18,12 @@ export default defineConfig({
     // can exceed the 5s Vitest default. Match the compat/server configs.
     testTimeout: 30_000,
     hookTimeout: 30_000,
+    // Limit discovery to src/ and test/ so nested git worktrees or scratch folders
+    // under the repo root are never picked up as test files.
+    include: [
+      'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
+      'test/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
+    ],
     // compat/server suites have their own node-environment configs
     // (vitest.config.compat.ts / vitest.config.server.ts); exclude here so
     // `pnpm test` doesn't pick them up under the wrong environment.

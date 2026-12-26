@@ -4120,6 +4120,7 @@ async function importBackupFromSourceUnguarded(dataSource, { maxBytes = 0, total
             // database.bin — a fresh import is a clear "data changed" signal.
             kvDel(REMOTE_MIGRATION_MARKER_KEY);
             clearEntities();
+            assetManifestStore?.clearAll();
         })();
     } catch (error) {
         // Earlier batches are committed already: take back the rows they added.
@@ -7943,6 +7944,7 @@ function clearExistingData() {
     // to re-evaluate against the new contents on the next ensureChatStore.
     kvDel(REMOTE_MIGRATION_MARKER_KEY);
     clearEntities();
+    assetManifestStore?.clearAll();
 }
 
 async function importHexFilesFromDir(dirPath) {
@@ -10133,6 +10135,7 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             sqliteDb.transaction(() => {
                 kvCopyValue(key, DB_BLOB_KEY);
                 pluginStorage.restoreFrom(snapshotPluginId(key));
+                assetManifestStore?.clearAll();
             })();
             // The flush above may have left one snapshot over the limits
             // while the restored one was protected.

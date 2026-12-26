@@ -34,6 +34,7 @@ interface BasicScriptingEngineState {
     inUse?: number;
     char?: character | simpleCharacterArgument;
     chat?: Chat;
+    stopSending?: boolean;
     sendContext?: ActiveSendContext;
     setVar?: (key:string, value:string) => boolean|void,
     getVar?: (key:string) => string,
@@ -126,6 +127,7 @@ export async function runScripted(code:string, arg:{
         ScriptingEngineState.moduleId = arg.moduleId
         ScriptingEngineState.char = char
         ScriptingEngineState.chat = chat
+        ScriptingEngineState.stopSending = false
         ScriptingEngineState.sendContext = arg.sendContext
         ScriptingEngineState.setVar = setVar
         ScriptingEngineState.getVar = getVar
@@ -202,7 +204,7 @@ export async function runScripted(code:string, arg:{
                 if(!ScriptingSafeIds.has(id)){
                     return
                 }
-                stopSending = true
+                ScriptingEngineState.stopSending = true
             })
             declareAPI('alertError', (id:string, value:string) => {
                 if(!ScriptingSafeIds.has(id)){
@@ -568,7 +570,11 @@ export async function runScripted(code:string, arg:{
                 }
 
                 try {
-                    const gen = await generateAIImage(value, char as character, negValue, 'inlay', options)
+                    const activeChar = getScriptChar(ScriptingEngineState) as character | undefined
+                    if(!activeChar){
+                        return 'Error: Image generation failed'
+                    }
+                    const gen = await generateAIImage(value, activeChar, negValue, 'inlay', options)
                     if(!gen){
                         return 'Error: Image generation failed'
                     }
@@ -1338,7 +1344,7 @@ export async function runScripted(code:string, arg:{
                     }
                 }   
                 if(res === false){
-                    stopSending = true
+                    ScriptingEngineState.stopSending = true
                 }
             } catch (error) {
                 console.error(error)
@@ -1382,6 +1388,7 @@ export async function runScripted(code:string, arg:{
             ScriptingLowLevelIds.delete(accessKey)
         }
         chat = ScriptingEngineState.chat
+        stopSending = ScriptingEngineState.stopSending ?? false
 
         return {
             stopSending, chat, res

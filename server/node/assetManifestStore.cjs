@@ -569,6 +569,18 @@ function createAssetManifestStore(db, options = {}) {
         };
     }
 
+    const clearAllTx = db.transaction(() => {
+        db.prepare('DELETE FROM asset_manifest_live').run();
+        db.prepare('DELETE FROM asset_manifests').run();
+        db.prepare('DELETE FROM asset_manifest_migration').run();
+    });
+
+    function clearAll() {
+        clearAllTx();
+        cache.clear();
+        cacheBytes = 0;
+    }
+
     return {
         putManifest,
         getLiveDescriptor,
@@ -581,6 +593,7 @@ function createAssetManifestStore(db, options = {}) {
         recordMigrationFailure,
         listMigrationState,
         listLiveDescriptors,
+        clearAll,
         stats,
     };
 }
