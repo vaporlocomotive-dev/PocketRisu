@@ -218,8 +218,51 @@ function hasExecutePermission(filePath) {
     }
 }
 
+const NODE_PROBE_TIMEOUT_MS = 10000;
+const NODE_VERSION_RE = /^v\d+\.\d+\.\d+/;
+
+function checkNodeRunnable(filePath) {
+    if (!isRegularFile(filePath)) {
+        return { ok: false, reason: 'missing or not a regular file' };
+    }
+    if (!hasExecutePermission(filePath)) {
+        return { ok: false, reason: 'not executable' };
+    }
+    try {
+        const output = execFileSync(filePath, ['--version'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            encoding: 'utf8',
+            timeout: NODE_PROBE_TIMEOUT_MS,
+            windowsHide: true,
+        });
+        const trimmed = typeof output === 'string' ? output.trim() : '';
+        if (!NODE_VERSION_RE.test(trimmed)) {
+            return { ok: false, reason: 'not runnable: unexpected --version output' };
+        }
+        return { ok: true, reason: null };
+    } catch (err) {
+        const code = err && typeof err === 'object' ? err.code : '';
+        const signal = err && typeof err === 'object' ? err.signal : '';
+        const status = err && typeof err === 'object' ? err.status : null;
+        const killed = Boolean(err && typeof err === 'object' && err.killed);
+        let detail;
+        if (code) {
+            detail = String(code);
+        } else if (killed && signal) {
+            detail = `timed out (${signal})`;
+        } else if (signal) {
+            detail = `killed by ${signal}`;
+        } else if (typeof status === 'number') {
+            detail = `exit code ${status}`;
+        } else {
+            detail = err && err.message ? err.message : String(err);
+        }
+        return { ok: false, reason: `not runnable: ${detail}` };
+    }
+}
+
 function isRunnableFile(filePath) {
-    return isRegularFile(filePath) && hasExecutePermission(filePath);
+    return checkNodeRunnable(filePath).ok;
 }
 
 function normalizePathForCompare(targetPath) {
@@ -270,7 +313,7 @@ function resolvesInsideDir(startPath, dirPath) {
     return finalReal ? isInside(finalReal) : false;
 }
 
-function findMissingRequiredPaths(rootDir) {
+function findMissingRequiredPaths(rootDir, { probeNode = true } = {}) {
     const missing = [];
     for (const entry of getRequiredEntries()) {
         if (!fs.existsSync(path.join(rootDir, entry))) {
@@ -282,15 +325,22 @@ function findMissingRequiredPaths(rootDir) {
         const fullPath = path.join(rootDir, relPath);
         if (!isRegularFile(fullPath)) {
             missing.push(relPath);
-        } else if (relPath === nodeRelPath && !hasExecutePermission(fullPath)) {
-            missing.push(`${relPath} (not executable)`);
+        } else if (relPath === nodeRelPath) {
+            if (probeNode) {
+                const check = checkNodeRunnable(fullPath);
+                if (!check.ok) {
+                    missing.push(`${relPath} (${check.reason})`);
+                }
+            } else if (!hasExecutePermission(fullPath)) {
+                missing.push(`${relPath} (not executable)`);
+            }
         }
     }
     return missing;
 }
 
-function validateRequiredPaths(rootDir, context) {
-    const missing = findMissingRequiredPaths(rootDir);
+function validateRequiredPaths(rootDir, context, options) {
+    const missing = findMissingRequiredPaths(rootDir, options);
     if (missing.length > 0) {
         throw new Error(`${context} is missing or has invalid required path(s): ${missing.join(', ')}`);
     }
@@ -324,15 +374,18 @@ function restoreBackupIntoRoot(backupDir, overwrite = true) {
 
 function findMissingLiveFiles(backupDir, cleanupDir = backupDir) {
     const missing = [];
-    const checkEntry = (relPath, existsFn = fs.existsSync, checkExec = false) => {
+    const checkEntry = (relPath, existsFn = fs.existsSync, checkRunnable = false) => {
         if (!existsFn(path.join(backupDir, relPath))) return;
         const livePath = path.join(ROOT, relPath);
         if (!existsFn(livePath)) {
             missing.push(relPath);
         } else if (resolvesInsideDir(livePath, cleanupDir)) {
             missing.push(`${relPath} (resolves inside ${cleanupDir})`);
-        } else if (checkExec && !hasExecutePermission(livePath)) {
-            missing.push(`${relPath} (not executable)`);
+        } else if (checkRunnable) {
+            const check = checkNodeRunnable(livePath);
+            if (!check.ok) {
+                missing.push(`${relPath} (${check.reason})`);
+            }
         }
     };
     const nodeRelPath = getBundledNodeRelPath();
@@ -571,7 +624,7 @@ async function main() {
             fs.renameSync(src, dest);
             moved.push(entry);
         }
-        validateRequiredPaths(ROOT, 'Installed update');
+        validateRequiredPaths(ROOT, 'Installed update', { probeNode: !isWin });
     } catch (e) {
         // Restore from backup on failure
         log(`Error moving files: ${e.message}`);
@@ -602,8 +655,9 @@ async function main() {
     // Phase 4 (Windows): stage bin/ update for update.bat post-step
     if (isWin) {
         const nodeExeName = path.basename(getBundledNodeRelPath());
-        if (!isRegularFile(path.join(newBin, nodeExeName))) {
-            error(`Downloaded Windows package is missing ${path.join('bin', nodeExeName)}. Update aborted before version finalize.`);
+        const newNodeCheck = checkNodeRunnable(path.join(newBin, nodeExeName));
+        if (!newNodeCheck.ok) {
+            error(`Downloaded Windows package has invalid ${path.join('bin', nodeExeName)} (${newNodeCheck.reason}). Update aborted before version finalize.`);
         }
         const stagedBin = path.join(tmpDir, 'new-bin');
         const skipBinUpdate = path.join(tmpDir, 'skip-bin-update');
@@ -613,8 +667,9 @@ async function main() {
             fs.writeFileSync(skipBinUpdate, 'same');
         } else {
             fs.cpSync(newBin, stagedBin, { recursive: true });
-            if (!isRegularFile(path.join(stagedBin, nodeExeName))) {
-                error(`Staged Windows bin/ is missing ${nodeExeName}. Update aborted before version finalize.`);
+            const stagedNodeCheck = checkNodeRunnable(path.join(stagedBin, nodeExeName));
+            if (!stagedNodeCheck.ok) {
+                error(`Staged Windows bin/ has invalid ${nodeExeName} (${stagedNodeCheck.reason}). Update aborted before version finalize.`);
             }
             log('Staged bundled Node update (will be applied after updater exits).');
         }
@@ -624,7 +679,7 @@ async function main() {
     // marker or clearing in-progress). On failure, leave in-progress and
     // backup/ intact so the next run can restore the previous installation.
     try {
-        validateRequiredPaths(ROOT, 'Installed update');
+        validateRequiredPaths(ROOT, 'Installed update', { probeNode: !isWin });
     } catch (e) {
         error(`${e.message}. Update aborted before finalization; backup preserved at: ${backupDir}`);
     }

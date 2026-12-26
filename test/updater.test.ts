@@ -17,9 +17,46 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-function writeFile(filePath: string, content: string): void {
+const HEALTHY_NODE_SCRIPT = '#!/bin/sh\necho v24.14.1\n'
+
+function makeHealthyNodeContent(label?: string): string {
+  return label ? `${HEALTHY_NODE_SCRIPT}# ${label}\n` : HEALTHY_NODE_SCRIPT
+}
+
+function makeTruncatedNodeBytes(): Buffer {
+  const fd = fs.openSync(process.execPath, 'r')
+  try {
+    const buf = Buffer.alloc(12)
+    const bytesRead = fs.readSync(fd, buf, 0, 12, 0)
+    return buf.subarray(0, bytesRead)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function writeFile(filePath: string, content: string | Buffer): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, content, 'utf-8')
+  if (typeof content === 'string') {
+    fs.writeFileSync(filePath, content, 'utf-8')
+  } else {
+    fs.writeFileSync(filePath, content)
+  }
+}
+
+function writeExecutableFile(filePath: string, content: string | Buffer): void {
+  writeFile(filePath, content)
+  if (process.platform !== 'win32') {
+    fs.chmodSync(filePath, 0o755)
+  }
+}
+
+function linkOrCopyRealNode(destPath: string): void {
+  fs.mkdirSync(path.dirname(destPath), { recursive: true })
+  try {
+    fs.linkSync(process.execPath, destPath)
+  } catch {
+    fs.copyFileSync(process.execPath, destPath)
+  }
 }
 
 function getExpectedSuffix(platform: NodeJS.Platform): string {
@@ -49,7 +86,7 @@ function createFakeInstall(root: string, options: {
     version = 'v1.0.0',
     serverContent = 'server-v1',
     distContent = '<html>v1</html>',
-    binContent = 'node-v1',
+    binContent = makeHealthyNodeContent('node-v1'),
     certContent = 'cert-v1',
     withBin = true,
     withServer = true,
@@ -61,7 +98,7 @@ function createFakeInstall(root: string, options: {
   writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'pocketrisu', version: version.replace(/^v/, '') }))
   writeFile(path.join(root, 'dist', 'index.html'), distContent)
   if (withBin) {
-    writeFile(path.join(root, getBundledNodeRelPath(platform)), binContent)
+    writeExecutableFile(path.join(root, getBundledNodeRelPath(platform)), binContent)
   } else {
     // Keep bin/ present with another file so tests catch missing node executable itself
     writeFile(path.join(root, 'bin', platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'), 'cf-v1')
@@ -81,7 +118,7 @@ function createFakeInstall(root: string, options: {
 function createUpdateArchive(platform: NodeJS.Platform, version = 'v1.1.0', options: {
   serverContent?: string
   distContent?: string
-  binContent?: string
+  binContent?: string | Buffer
   withBinNode?: boolean
   withServerFile?: boolean
   withDistIndex?: boolean
@@ -91,7 +128,7 @@ function createUpdateArchive(platform: NodeJS.Platform, version = 'v1.1.0', opti
   const {
     serverContent = 'server-v2',
     distContent = '<html>v2</html>',
-    binContent = 'node-v2',
+    binContent = makeHealthyNodeContent('node-v2'),
     withBinNode = true,
     withServerFile = true,
     withDistIndex = true,
@@ -109,7 +146,7 @@ function createUpdateArchive(platform: NodeJS.Platform, version = 'v1.1.0', opti
     writeFile(path.join(pkgRoot, 'server', 'node', 'other.txt'), 'placeholder')
   }
   if (withBinNode) {
-    writeFile(path.join(pkgRoot, getBundledNodeRelPath(platform)), binContent)
+    writeExecutableFile(path.join(pkgRoot, getBundledNodeRelPath(platform)), binContent)
   } else {
     writeFile(path.join(pkgRoot, 'bin', platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'), 'cf-v2')
   }
@@ -221,8 +258,34 @@ if (process.env.TEST_SYMLINKS) {
   fs.statSync = (file, opts) => origStatSync(resolveVirtual(file), opts);
   fs.realpathSync = Object.assign((file, opts) => origRealpathSync(resolveVirtual(file), opts), origRealpathSync);
   fs.accessSync = (file, mode) => origAccessSync(resolveVirtual(file), mode);
+  const origReadFileSync = fs.readFileSync.bind(fs);
+  fs.readFileSync = (file, opts) => origReadFileSync(typeof file === 'string' ? resolveVirtual(file) : file, opts);
   fs.existsSync = (file) => {
     try { return origExistsSync(resolveVirtual(file)); } catch { return false; }
+  };
+}
+
+if (process.env.TEST_MOCK_NODE_PROBE === '1') {
+  // Windows cannot execute POSIX #!/bin/sh fixtures or extensionless bin/node
+  // binaries; mirror OS behavior for cross-platform simulated tests while
+  // letting native Windows tests disable this flag to probe real node.exe.
+  const childProcess = require('node:child_process');
+  const origExecFileSync = childProcess.execFileSync.bind(childProcess);
+  childProcess.execFileSync = (file, args, opts) => {
+    if (Array.isArray(args) && args.length === 1 && args[0] === '--version' && typeof file === 'string') {
+      const data = fs.readFileSync(file);
+      const text = data.toString('utf8');
+      if (text.startsWith('#!/bin/sh\\n')) {
+        const echoLine = text.split('\\n').find((line) => line.startsWith('echo '));
+        if (echoLine) {
+          return echoLine.slice(5).trim() + '\\n';
+        }
+      }
+      const err = new Error('spawnSync ' + file + ' ENOEXEC');
+      err.code = 'ENOEXEC';
+      throw err;
+    }
+    return origExecFileSync(file, args, opts);
   };
 }
 
@@ -293,8 +356,10 @@ function runUpdater(root: string, options: {
   deleteBeforeVersionFinalize?: string
   nonExecPaths?: string[]
   symlinks?: Record<string, string>
+  mockNodeProbe?: boolean
 }) {
   const preloadPath = writePreloadScript(makeTempDir('risu-updater-preload-'))
+  const mockNodeProbe = options.mockNodeProbe ?? process.platform === 'win32'
   return spawnSync(process.execPath, ['--require', preloadPath, path.join(root, 'scripts', 'updater.cjs')], {
     cwd: root,
     encoding: 'utf-8',
@@ -311,6 +376,7 @@ function runUpdater(root: string, options: {
       TEST_DELETE_BEFORE_VERSION_FINALIZE: options.deleteBeforeVersionFinalize ?? '',
       TEST_NON_EXEC_PATHS: options.nonExecPaths ? JSON.stringify(options.nonExecPaths) : '',
       TEST_SYMLINKS: options.symlinks ? JSON.stringify(options.symlinks) : '',
+      TEST_MOCK_NODE_PROBE: mockNodeProbe ? '1' : '0',
     },
   })
 }
@@ -381,10 +447,10 @@ describe('scripts/updater.cjs recovery and finalization', () => {
 
   test('Windows staging keeps in-progress marker and backup alive until update.bat finishes', () => {
     const root = makeTempDir('risu-updater-win-')
-    createFakeInstall(root, { platform: 'win32', version: 'v1.0.0', serverContent: 'server-v1', binContent: 'node-v1' })
+    createFakeInstall(root, { platform: 'win32', version: 'v1.0.0', serverContent: 'server-v1', binContent: makeHealthyNodeContent('node-v1') })
     const { archivePath, assetName } = createUpdateArchive('win32', 'v1.1.0', {
       serverContent: 'server-v2',
-      binContent: 'node-v2',
+      binContent: makeHealthyNodeContent('node-v2'),
     })
 
     const run1 = runUpdater(root, {
@@ -594,12 +660,13 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     { platform: 'linux' as const, missing: 'dist/index.html', pkgOpts: { withDistIndex: false } },
   ])('package missing $missing ($platform) is rejected before replacing live install', ({ platform, missing, pkgOpts }) => {
     const root = makeTempDir(`risu-updater-pkgmiss-${platform}-`)
+    const nodeV1 = makeHealthyNodeContent('node-v1')
     createFakeInstall(root, {
       platform,
       version: 'v1.0.0',
       serverContent: 'server-v1',
       distContent: '<html>v1</html>',
-      binContent: 'node-v1',
+      binContent: nodeV1,
     })
     const { archivePath, assetName } = createUpdateArchive(platform, 'v1.1.0', pkgOpts)
     const expectedPath = path.join(...missing.split('/'))
@@ -614,7 +681,7 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
     expect(fs.readFileSync(path.join(root, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
     expect(fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf-8')).toBe('<html>v1</html>')
-    expect(fs.readFileSync(path.join(root, getBundledNodeRelPath(platform)), 'utf-8')).toBe('node-v1')
+    expect(fs.readFileSync(path.join(root, getBundledNodeRelPath(platform)), 'utf-8')).toBe(nodeV1)
     expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(false)
   })
 
@@ -630,12 +697,12 @@ describe('scripts/updater.cjs recovery and finalization', () => {
       version: 'v1.0.0',
       serverContent: 'server-v1',
       distContent: '<html>v1</html>',
-      binContent: 'node-v1',
+      binContent: makeHealthyNodeContent('node-v1'),
     })
     const { archivePath, assetName } = createUpdateArchive(platform, 'v1.1.0', {
       serverContent: 'server-v2',
       distContent: '<html>v2</html>',
-      binContent: 'node-v2',
+      binContent: makeHealthyNodeContent('node-v2'),
     })
 
     const res = runUpdater(root, {
@@ -701,10 +768,10 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     const liveNode = path.join(root, nodeRel)
     const backupDir = path.join(root, '.update-tmp', 'backup')
     const backupNode = path.join(backupDir, nodeRel)
-    writeFile(backupNode, 'runnable-backup-node')
+    const backupNodeContent = makeHealthyNodeContent('runnable-backup-node')
+    writeExecutableFile(backupNode, backupNodeContent)
     if (process.platform !== 'win32') {
       fs.chmodSync(liveNode, 0o644)
-      fs.chmodSync(backupNode, 0o755)
     }
 
     const res = runUpdater(root, {
@@ -717,22 +784,23 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(res.stderr).toContain(backupDir)
     expect(res.stderr).toContain(nodeRel)
     expect(res.stderr).toContain('not executable')
-    expect(fs.readFileSync(backupNode, 'utf-8')).toBe('runnable-backup-node')
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe(backupNodeContent)
   })
 
   test('package with non-executable bin/node on POSIX is rejected before replacing live files or bumping version', () => {
     const root = makeTempDir('risu-updater-noexec-pkg-')
+    const nodeV1 = makeHealthyNodeContent('node-v1')
     createFakeInstall(root, {
       platform: 'linux',
       version: 'v1.0.0',
       serverContent: 'server-v1',
       distContent: '<html>v1</html>',
-      binContent: 'node-v1',
+      binContent: nodeV1,
     })
     const { archivePath, assetName } = createUpdateArchive('linux', 'v1.1.0', {
       serverContent: 'server-v2',
       distContent: '<html>v2</html>',
-      binContent: 'node-v2',
+      binContent: makeHealthyNodeContent('node-v2'),
     })
     if (process.platform !== 'win32') {
       // Rewrite archive with mode 0644 on bin/node
@@ -754,8 +822,119 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
     expect(fs.readFileSync(path.join(root, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
     expect(fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf-8')).toBe('<html>v1</html>')
-    expect(fs.readFileSync(path.join(root, 'bin', 'node'), 'utf-8')).toBe('node-v1')
+    expect(fs.readFileSync(path.join(root, 'bin', 'node'), 'utf-8')).toBe(nodeV1)
     expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(false)
+  })
+
+  test.each([
+    { label: 'empty 0755', makeBadContent: () => Buffer.alloc(0) },
+    { label: '12-byte truncated 0755', makeBadContent: () => makeTruncatedNodeBytes() },
+  ])('unmarked runnable backup is preserved when live bin/node is $label and download returns 503', ({ makeBadContent }) => {
+    const root = makeTempDir('risu-updater-unrunnable-live-')
+    createFakeInstall(root, { platform: 'linux', version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    const nodeRel = getBundledNodeRelPath('linux')
+    const liveNode = path.join(root, nodeRel)
+    const backupDir = path.join(root, '.update-tmp', 'backup')
+    const backupNode = path.join(backupDir, nodeRel)
+    const backupNodeContent = makeHealthyNodeContent('only-runnable-backup')
+    writeExecutableFile(liveNode, makeBadContent())
+    writeExecutableFile(backupNode, backupNodeContent)
+
+    const res = runUpdater(root, {
+      platform: 'linux',
+      failDownload: true,
+      downloadStatus: 503,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(backupDir)
+    expect(res.stderr).toContain(nodeRel)
+    expect(res.stderr).toContain('not runnable')
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe(backupNodeContent)
+    if (process.platform !== 'win32') {
+      expect(execFileSync(backupNode, ['--version'], { encoding: 'utf-8' }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+    }
+  })
+
+  test.each([
+    { label: 'empty 0755', makeBadContent: () => Buffer.alloc(0) },
+    { label: '12-byte truncated 0755', makeBadContent: () => makeTruncatedNodeBytes() },
+  ])('fresh package with $label bin/node is rejected without advancing version or harming live Node', ({ makeBadContent }) => {
+    const root = makeTempDir('risu-updater-unrunnable-pkg-')
+    const nodeV1 = makeHealthyNodeContent('node-v1')
+    createFakeInstall(root, {
+      platform: 'linux',
+      version: 'v1.0.0',
+      serverContent: 'server-v1',
+      distContent: '<html>v1</html>',
+      binContent: nodeV1,
+    })
+    const { archivePath, assetName } = createUpdateArchive('linux', 'v1.1.0', {
+      serverContent: 'server-v2',
+      distContent: '<html>v2</html>',
+      binContent: makeBadContent(),
+    })
+
+    const res = runUpdater(root, {
+      platform: 'linux',
+      archivePath,
+      assetName,
+    })
+    expect(res.status).not.toBe(0)
+    expect(res.stderr).toContain(path.join('bin', 'node'))
+    expect(res.stderr).toContain('not runnable')
+    expect(fs.readFileSync(path.join(root, '.installed-version'), 'utf-8').trim()).toBe('v1.0.0')
+    expect(fs.readFileSync(path.join(root, 'server', 'node', 'server.cjs'), 'utf-8')).toBe('server-v1')
+    expect(fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf-8')).toBe('<html>v1</html>')
+    expect(fs.readFileSync(path.join(root, 'bin', 'node'), 'utf-8')).toBe(nodeV1)
+    expect(fs.existsSync(path.join(root, '.update-tmp', 'in-progress'))).toBe(false)
+    if (process.platform !== 'win32') {
+      expect(execFileSync(path.join(root, 'bin', 'node'), ['--version'], { encoding: 'utf-8' }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+    }
+  })
+
+  test.skipIf(process.platform !== 'win32')('native Windows node.exe runnable probe preserves backup for empty/truncated live binary and cleans stale backup for healthy binary', () => {
+    const nodeRel = getBundledNodeRelPath('win32')
+    for (const bad of [
+      { label: 'empty', content: Buffer.alloc(0) },
+      { label: 'truncated-12b', content: makeTruncatedNodeBytes() },
+    ]) {
+      const root = makeTempDir(`risu-updater-winprobe-${bad.label}-`)
+      createFakeInstall(root, { platform: 'win32', version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+      writeFile(path.join(root, nodeRel), bad.content)
+      const backupDir = path.join(root, '.update-tmp', 'backup')
+      const backupNode = path.join(backupDir, nodeRel)
+      linkOrCopyRealNode(backupNode)
+
+      const res = runUpdater(root, {
+        platform: 'win32',
+        failDownload: true,
+        downloadStatus: 503,
+        mockNodeProbe: false,
+      })
+      expect(res.status).not.toBe(0)
+      expect(res.stderr).toContain(backupDir)
+      expect(res.stderr).toContain(nodeRel)
+      expect(res.stderr).toContain('not runnable')
+      expect(fs.existsSync(backupNode)).toBe(true)
+      expect(execFileSync(backupNode, ['--version'], { encoding: 'utf-8', windowsHide: true }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+    }
+
+    const healthyRoot = makeTempDir('risu-updater-winprobe-ok-')
+    createFakeInstall(healthyRoot, { platform: 'win32', version: 'v1.0.0', withBin: false, withServer: true, withCert: true })
+    const liveNode = path.join(healthyRoot, nodeRel)
+    linkOrCopyRealNode(liveNode)
+    const staleBackupDir = path.join(healthyRoot, '.update-tmp', 'backup')
+    linkOrCopyRealNode(path.join(staleBackupDir, nodeRel))
+
+    const okRes = runUpdater(healthyRoot, {
+      platform: 'win32',
+      failDownload: true,
+      downloadStatus: 503,
+      mockNodeProbe: false,
+    })
+    expect(okRes.status).not.toBe(0)
+    expect(fs.existsSync(staleBackupDir)).toBe(false)
+    expect(execFileSync(liveNode, ['--version'], { encoding: 'utf-8', windowsHide: true }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
   })
 
   test('unmarked backup is preserved when live bin/node symlink resolves inside .update-tmp/backup (direct or nested)', () => {
@@ -822,11 +1001,9 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     // Prefix-similar sibling directory: .update-tmp-external must NOT match .update-tmp
     const externalDir = path.join(root, '.update-tmp-external')
     const externalNode = path.join(externalDir, 'node')
-    writeFile(externalNode, 'external-node')
-    if (process.platform !== 'win32') {
-      fs.chmodSync(backupNode, 0o755)
-      fs.chmodSync(externalNode, 0o755)
-    }
+    const externalNodeContent = makeHealthyNodeContent('external-node')
+    writeExecutableFile(backupNode, makeHealthyNodeContent('stale-backup-node'))
+    writeExecutableFile(externalNode, externalNodeContent)
 
     const externalTarget = path.join('..', '.update-tmp-external', 'node')
     const usedReal = tryCreateFileSymlink(externalTarget, liveNode)
@@ -838,9 +1015,9 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     })
     expect(res.status).not.toBe(0)
     expect(fs.existsSync(backupDir)).toBe(false)
-    expect(fs.readFileSync(externalNode, 'utf-8')).toBe('external-node')
+    expect(fs.readFileSync(externalNode, 'utf-8')).toBe(externalNodeContent)
     if (usedReal) {
-      expect(fs.readFileSync(liveNode, 'utf-8')).toBe('external-node')
+      expect(fs.readFileSync(liveNode, 'utf-8')).toBe(externalNodeContent)
     }
   })
 
@@ -854,10 +1031,7 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     const backupDir = path.join(insideRoot, '.update-tmp', 'backup')
     const backupBin = path.join(backupDir, 'bin')
     const backupNode = path.join(backupDir, nodeRel)
-    writeFile(backupNode, 'junction-backup-node')
-    if (process.platform !== 'win32') {
-      fs.chmodSync(backupNode, 0o755)
-    }
+    writeExecutableFile(backupNode, makeHealthyNodeContent('junction-backup-node'))
     const junctionTarget = process.platform === 'win32'
       ? path.join(insideRoot, '.UPDATE-TMP', 'BACKUP', 'bin')
       : backupBin
@@ -866,12 +1040,13 @@ describe('scripts/updater.cjs recovery and finalization', () => {
       platform: process.platform,
       failDownload: true,
       downloadStatus: 503,
+      mockNodeProbe: false,
     })
     expect(insideRes.status).not.toBe(0)
     expect(insideRes.stderr).toContain(backupDir)
     expect(insideRes.stderr).toContain('resolves inside')
-    expect(fs.readFileSync(backupNode, 'utf-8')).toBe('junction-backup-node')
-    expect(fs.readFileSync(path.join(insideRoot, nodeRel), 'utf-8')).toBe('junction-backup-node')
+    expect(fs.readFileSync(backupNode, 'utf-8')).toBe(makeHealthyNodeContent('junction-backup-node'))
+    expect(fs.readFileSync(path.join(insideRoot, nodeRel), 'utf-8')).toBe(makeHealthyNodeContent('junction-backup-node'))
 
     // 2. Outside .update-tmp (prefix-similar sibling .update-tmp-external)
     const outsideRoot = makeTempDir('risu-updater-junction-out-')
@@ -879,40 +1054,48 @@ describe('scripts/updater.cjs recovery and finalization', () => {
     fs.rmSync(path.join(outsideRoot, 'bin'), { recursive: true, force: true })
     const outBackupDir = path.join(outsideRoot, '.update-tmp', 'backup')
     const outBackupNode = path.join(outBackupDir, nodeRel)
-    writeFile(outBackupNode, 'stale-backup-node')
     const extBin = path.join(outsideRoot, '.update-tmp-external')
     const extNode = path.join(extBin, path.basename(nodeRel))
-    writeFile(extNode, 'external-junction-node')
-    if (process.platform !== 'win32') {
-      fs.chmodSync(outBackupNode, 0o755)
-      fs.chmodSync(extNode, 0o755)
+    if (process.platform === 'win32') {
+      linkOrCopyRealNode(outBackupNode)
+      linkOrCopyRealNode(extNode)
+    } else {
+      writeExecutableFile(outBackupNode, makeHealthyNodeContent('stale-backup-node'))
+      writeExecutableFile(extNode, makeHealthyNodeContent('external-junction-node'))
     }
     fs.symlinkSync(extBin, path.join(outsideRoot, 'bin'), linkType)
     const outsideRes = runUpdater(outsideRoot, {
       platform: process.platform,
       failDownload: true,
       downloadStatus: 503,
+      mockNodeProbe: false,
     })
     expect(outsideRes.status).not.toBe(0)
     expect(fs.existsSync(outBackupDir)).toBe(false)
-    expect(fs.readFileSync(extNode, 'utf-8')).toBe('external-junction-node')
-    expect(fs.readFileSync(path.join(outsideRoot, nodeRel), 'utf-8')).toBe('external-junction-node')
+    if (process.platform === 'win32') {
+      expect(execFileSync(extNode, ['--version'], { encoding: 'utf-8', windowsHide: true }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+      expect(execFileSync(path.join(outsideRoot, nodeRel), ['--version'], { encoding: 'utf-8', windowsHide: true }).trim()).toMatch(/^v\d+\.\d+\.\d+/)
+    } else {
+      expect(fs.readFileSync(extNode, 'utf-8')).toBe(makeHealthyNodeContent('external-junction-node'))
+      expect(fs.readFileSync(path.join(outsideRoot, nodeRel), 'utf-8')).toBe(makeHealthyNodeContent('external-junction-node'))
+    }
   })
 
   test('non-executable live bin/node with identical bytes is not skipped during update replacement', () => {
     const root = makeTempDir('risu-updater-repair-exec-')
+    const sameNode = makeHealthyNodeContent('same-node-bytes')
     createFakeInstall(root, {
       platform: 'linux',
       version: 'v1.0.0',
       serverContent: 'server-v1',
       distContent: '<html>v1</html>',
-      binContent: 'same-node-bytes',
+      binContent: sameNode,
     })
     const liveNode = path.join(root, 'bin', 'node')
     const { archivePath, assetName } = createUpdateArchive('linux', 'v1.1.0', {
       serverContent: 'server-v2',
       distContent: '<html>v2</html>',
-      binContent: 'same-node-bytes',
+      binContent: sameNode,
     })
     if (process.platform !== 'win32') {
       fs.chmodSync(liveNode, 0o644)
