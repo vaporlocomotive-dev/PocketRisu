@@ -576,9 +576,14 @@ impl AppState {
                 )
                 .ok()
                 .map(|(p, _)| p);
+                if validated
+                    .as_ref()
+                    .is_some_and(|p| crate::path_guard::same_real_path(p, &default_inlay_dir))
+                {
+                    return None;
+                }
                 let ok_path = validated.filter(|p| {
                     !crate::path_guard::paths_overlap(p, &active_backups_dir)
-                        && !crate::path_guard::same_real_path(p, &default_inlay_dir)
                         && !std::fs::symlink_metadata(p)
                             .map(|m| m.file_type().is_symlink() || !m.is_dir())
                             .unwrap_or(false)
@@ -592,6 +597,7 @@ impl AppState {
             Some(path) => {
                 if let Err(err) = std::fs::create_dir_all(&path) {
                     eprintln!("[inlays] Failed to create configured inlay directory '{}': {err}; falling back to default {}", path.display(), default_inlay_dir.display());
+                    let _ = std::fs::remove_file(save_dir.join("__inlay_path"));
                     default_inlay_dir.clone()
                 } else {
                     let _ = std::fs::write(save_dir.join("__inlay_path"), path.to_string_lossy().as_bytes());
@@ -599,9 +605,7 @@ impl AppState {
                 }
             }
             None => {
-                if db.kv_get("config/inlay-dir-path").is_none() {
-                    let _ = std::fs::remove_file(save_dir.join("__inlay_path"));
-                }
+                let _ = std::fs::remove_file(save_dir.join("__inlay_path"));
                 default_inlay_dir.clone()
             }
         };

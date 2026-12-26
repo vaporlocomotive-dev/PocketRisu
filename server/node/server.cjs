@@ -7360,12 +7360,16 @@ app.post('/api/backup/server/restore', async (req, res, next) => {
             return;
         }
 
-        const disk = await checkDiskSpace(fileStat.size * BACKUP_DISK_HEADROOM);
+        const required = fileStat.size * BACKUP_DISK_HEADROOM;
+        let disk = await checkDiskSpace(required, savePath);
+        if (disk.ok && !sameFilesystem(savePath, inlayDir)) {
+            disk = await checkDiskSpace(required, inlayDir);
+        }
         if (!disk.ok) {
             res.status(507).json({
                 error: 'Insufficient disk space',
                 available: disk.available,
-                required: fileStat.size * BACKUP_DISK_HEADROOM,
+                required,
             });
             return;
         }
@@ -9872,21 +9876,12 @@ app.post('/api/db/optimize', async (req, res, next) => {
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const dbFilePath = path.join(saveDir, 'risuai.db');
-        const preDbSize = statSafe(dbFilePath)?.size ?? 0;
-
-        // VACUUM peaks at ~2x the DB size on disk: the transient copy it builds
-        // (routed to the save dir via SQLITE_TMPDIR) plus the WAL inflating to
-        // roughly the full DB while the copy is written back.
-        const { free } = await diskFreeStat(saveDir);
-        if (preDbSize > 0 && free != null && free < preDbSize * 2.2) {
-            return res.status(400).json({
-                error: 'Insufficient disk space for VACUUM',
-                required: Math.ceil(preDbSize * 2.2),
-                free,
-            });
-        }
 
         const result = await queueStorageOperation(async () => {
+            const busy = storageBusyMessage();
+            if (busy) {
+                return { status: 409, body: { error: busy } };
+            }
             await flushPendingDb();
             const t0 = Date.now();
             // Reclaim chunks orphaned by edits/snapshot rotation before VACUUM, so
@@ -9895,6 +9890,22 @@ app.post('/api/db/optimize', async (req, res, next) => {
             let gcDeleted = 0;
             try { gcDeleted = gcChunks(); } catch (e) { logger.warn('[Optimize] chunk gc failed:', e?.message || e); }
             try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn('[Optimize] checkpoint failed:', e?.message || e); }
+
+            // Measure DB size and verify 2.2x headroom AFTER flushing and checkpointing
+            // so a large pending write or -wal cannot bypass the space check.
+            const preDbSize = statSafe(dbFilePath)?.size ?? 0;
+            const { free } = await diskFreeStat(saveDir);
+            if (preDbSize > 0 && free != null && free < preDbSize * 2.2) {
+                return {
+                    status: 400,
+                    body: {
+                        error: 'Insufficient disk space for VACUUM',
+                        required: Math.ceil(preDbSize * 2.2),
+                        free,
+                    },
+                };
+            }
+
             // VACUUM copies the entire DB into a transient database that honors
             // temp_store. With the session-wide temp_store=MEMORY that copy
             // lands in RAM and OOM-kills the process on multi-GB DBs, so spill
@@ -9911,41 +9922,54 @@ app.post('/api/db/optimize', async (req, res, next) => {
             const elapsed = Date.now() - t0;
             const postDbSize = statSafe(dbFilePath)?.size ?? 0;
             return {
-                ok: true,
-                elapsedMs: elapsed,
-                preDbSize,
-                postDbSize,
-                reclaimed: Math.max(0, preDbSize - postDbSize),
-                chunksReclaimed: gcDeleted,
+                status: 200,
+                body: {
+                    ok: true,
+                    elapsedMs: elapsed,
+                    preDbSize,
+                    postDbSize,
+                    reclaimed: Math.max(0, preDbSize - postDbSize),
+                    chunksReclaimed: gcDeleted,
+                },
             };
         });
-        res.json(result);
+        res.status(result.status).json(result.body);
     } catch (err) { next(err); }
 });
 
 app.post('/api/db/wal-checkpoint', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res, { changesData: false })) return;
+    if (storageBusyMessage()) {
+        return res.status(409).json({ error: storageBusyMessage() });
+    }
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const walFilePath = path.join(saveDir, 'risuai.db-wal');
-        const preWalSize = statSafe(walFilePath)?.size ?? 0;
 
         const result = await queueStorageOperation(async () => {
+            const busy = storageBusyMessage();
+            if (busy) {
+                return { status: 409, body: { error: busy } };
+            }
+            const preWalSize = statSafe(walFilePath)?.size ?? 0;
             await flushPendingDb();
             const t0 = Date.now();
             checkpointWal('TRUNCATE');
             const elapsed = Date.now() - t0;
             const postWalSize = statSafe(walFilePath)?.size ?? 0;
             return {
-                ok: true,
-                elapsedMs: elapsed,
-                preWalSize,
-                postWalSize,
-                reclaimed: Math.max(0, preWalSize - postWalSize),
+                status: 200,
+                body: {
+                    ok: true,
+                    elapsedMs: elapsed,
+                    preWalSize,
+                    postWalSize,
+                    reclaimed: Math.max(0, preWalSize - postWalSize),
+                },
             };
         });
-        res.json(result);
+        res.status(result.status).json(result.body);
     } catch (err) { next(err); }
 });
 

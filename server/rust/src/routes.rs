@@ -4226,7 +4226,7 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -4243,16 +4243,16 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
             return resp;
         }
         let state = &state2;
-        let pre = stat_size(&state.save_dir.join("risuai.db"));
-        let (free, _) = disk_free_stat(&state.save_dir);
-        if pre > 0 && free.unwrap_or(i64::MAX) < (pre as f64 * 2.2) as i64 {
-            return err_json_with(StatusCode::BAD_REQUEST, "Insufficient disk space for VACUUM", json!({ "required": (pre as f64 * 2.2) as i64, "free": free }));
-        }
         if let Err(fail) = flush_pending_db_unlocked(state) {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, &fail);
         }
         let chunks_reclaimed = state.db.gc_chunks().unwrap_or(0);
         let _ = state.db.checkpoint_wal();
+        let pre = stat_size(&state.save_dir.join("risuai.db"));
+        let (free, _) = disk_free_stat(&state.save_dir);
+        if pre > 0 && free.unwrap_or(i64::MAX) < (pre as f64 * 2.2) as i64 {
+            return err_json_with(StatusCode::BAD_REQUEST, "Insufficient disk space for VACUUM", json!({ "required": (pre as f64 * 2.2) as i64, "free": free }));
+        }
         let _ = state.db.with(|c| c.execute("PRAGMA temp_store = FILE", []));
         let result = state.db.with(|c| c.execute("VACUUM", []));
         let _ = state.db.with(|c| c.execute("PRAGMA temp_store = MEMORY", []));
@@ -4272,7 +4272,7 @@ async fn db_wal_checkpoint_route(State(state): State<Arc<AppState>>, headers: He
     if let Err(fail) = auth::check_auth(&state, &headers, false) {
         return auth_resp(fail);
     }
-    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: true, allow_during_import: false, replaces_data: false };
+    let opts = CheckActiveSessionOpts { allow_expired: false, max_expired_age_ms: None, changes_data: false, allow_during_import: false, replaces_data: false };
     let _session_guard = match auth::check_active_session(&state, &headers, opts) {
         Ok(auth) => auth,
         Err(fail) => return auth_resp(fail),
@@ -4617,9 +4617,15 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
     let Some(raw) = body.get("path").and_then(|v| v.as_str()).map(str::to_string) else {
         return err_json(StatusCode::BAD_REQUEST, "Path required");
     };
+    // Serialize with PUT /api/inlays/path so concurrent path updates cannot commit overlapping directories.
+    let path_guard = match try_acquire_inlay_path_change(&state) {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
     let previous = backups_dir(&state).await;
     let state2 = state.clone();
-    let work = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), Response> {
+    let work = tokio::task::spawn_blocking(move || -> Result<PathBuf, Response> {
+        let _path_guard = path_guard;
         let root = server_root_dir();
         let extra_roots = std::env::var("POCKETRISU_ALLOWED_BACKUP_ROOTS").ok();
         let (resolved, allowed_root) = match path_guard::validate_backup_dir_path(
@@ -4676,17 +4682,16 @@ async fn backup_server_path_put_route(State(state): State<Arc<AppState>>, header
         }
         // server.cjs writeBackupPathMarker: plaintext marker the updater reads.
         let _ = std::fs::write(state2.save_dir.join("__backup_path"), &resolved_str);
-        Ok((resolved, resolved_str))
+        *state2.backups_dir_config.blocking_lock() = Some(resolved_str);
+        Ok(resolved)
     })
     .await;
-    let (_resolved, resolved_str) = match work {
-        Ok(Ok(pair)) => pair,
+    let dir = match work {
+        Ok(Ok(resolved)) => resolved,
         Ok(Err(resp)) => return resp,
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     };
-    *state.backups_dir_config.lock().await = Some(resolved_str);
     let default_dir = default_backups_dir(&state);
-    let dir = backups_dir(&state).await;
     Json(json!({
         "path": dir.to_string_lossy(),
         "previous": previous.to_string_lossy(),
@@ -5269,8 +5274,15 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
     if !is_backup_filename(&filename) {
         return err_json(StatusCode::BAD_REQUEST, "Invalid backup filename");
     }
+    // Acquire import_flag BEFORE snapshotting backups_dir / inlay_dir and checking disk space
+    // so a concurrent PUT /api/inlays/path or PUT /api/backup/server/path cannot race past preflight.
+    let import_flag = match try_acquire_import_flag(&state) {
+        Ok(flag) => flag,
+        Err(resp) => return resp,
+    };
     let dir = backups_dir(&state).await;
     let save_dir = state.save_dir.clone();
+    let inlay_dir = state.inlay_dir();
     let space = tokio::task::spawn_blocking(move || {
         let (canon_path, stat) = match path_guard::resolve_existing_regular_file_in_dir(&dir, &filename) {
             Ok(Some(found)) => found,
@@ -5281,7 +5293,12 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
         };
         let total_bytes = stat.len();
         let required = total_bytes.saturating_mul(2);
-        let (ok, free) = check_disk_space(&save_dir, required);
+        let (mut ok, mut free) = check_disk_space(&save_dir, required);
+        if ok && !path_guard::same_filesystem(&save_dir, &inlay_dir) {
+            let inlay_check = check_disk_space(&inlay_dir, required);
+            ok = inlay_check.0;
+            free = inlay_check.1;
+        }
         if !ok {
             return Err(err_json_with(StatusCode::INSUFFICIENT_STORAGE, "Insufficient disk space", json!({ "available": free, "required": required })));
         }
@@ -5292,10 +5309,6 @@ async fn backup_server_restore_route(State(state): State<Arc<AppState>>, headers
         Ok(Ok(pair)) => pair,
         Ok(Err(resp)) => return resp,
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
-    };
-    let import_flag = match try_acquire_import_flag(&state) {
-        Ok(flag) => flag,
-        Err(resp) => return resp,
     };
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
     impl Drop for AbortOnDrop {
