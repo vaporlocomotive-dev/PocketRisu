@@ -20,6 +20,8 @@ jobs:
     env:
       CARGO_BUILD_JOBS: '4'
       UV_THREADPOOL_SIZE: '2'
+      POCKETRISU_RUST_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-server
+      POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -173,6 +175,8 @@ jobs:
       CARGO_BUILD_JOBS: '4'
       UV_THREADPOOL_SIZE: '2'
       TOKIO_WORKER_THREADS: '2'
+      POCKETRISU_RUST_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-server
+      POCKETRISU_RUST_BACKUP_BIN: ${{ github.workspace }}/server/rust/target/debug/pocketrisu-backup
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
