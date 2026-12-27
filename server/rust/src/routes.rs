@@ -4249,9 +4249,12 @@ async fn db_optimize_route(State(state): State<Arc<AppState>>, headers: HeaderMa
         let chunks_reclaimed = state.db.gc_chunks().unwrap_or(0);
         let _ = state.db.checkpoint_wal();
         let pre = stat_size(&state.save_dir.join("risuai.db"));
+        let pre_wal = stat_size(&state.save_dir.join("risuai.db-wal"));
+        let pre_total = pre.saturating_add(pre_wal);
         let (free, _) = disk_free_stat(&state.save_dir);
-        if pre > 0 && free.unwrap_or(i64::MAX) < (pre as f64 * 2.2) as i64 {
-            return err_json_with(StatusCode::BAD_REQUEST, "Insufficient disk space for VACUUM", json!({ "required": (pre as f64 * 2.2) as i64, "free": free }));
+        let required = (pre_total as f64 * 2.2).ceil() as i64;
+        if pre_total > 0 && free.unwrap_or(i64::MAX) < required {
+            return err_json_with(StatusCode::BAD_REQUEST, "Insufficient disk space for VACUUM", json!({ "required": required, "free": free }));
         }
         let _ = state.db.with(|c| c.execute("PRAGMA temp_store = FILE", []));
         let result = state.db.with(|c| c.execute("VACUUM", []));
