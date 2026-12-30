@@ -108,14 +108,15 @@ class MainActivity : TauriActivity() {
     hardenWebViewSettings(webView.settings)
     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
       // Android WebView's allowedOriginRules does not support port wildcards (e.g. ":*"),
-      // and the loopback bridge binds a dynamic per-backend port. Use "*" here and enforce
-      // main-frame + loopback http sourceOrigin strictly inside the listener callback.
+      // and the loopback bridge binds a dynamic per-backend port on 127.0.0.1. Use "*"
+      // here and enforce main-frame + exact http://127.0.0.1:<port> match against
+      // this webView.url (failing closed when null) inside the listener callback.
       WebViewCompat.addWebMessageListener(
         webView,
         "__PocketRisuAndroid",
         WEB_MESSAGE_LISTENER_ALLOWED_ORIGIN_RULES,
       ) { _, message, sourceOrigin, isMainFrame, _ ->
-        val pageUrl = webView.url ?: activeWebView?.url
+        val pageUrl = webView.url
         if (!isAllowedWebMessageOrigin(sourceOrigin.toString(), isMainFrame, pageUrl)) {
           return@addWebMessageListener
         }
@@ -138,7 +139,7 @@ class MainActivity : TauriActivity() {
       }
     }
     webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-      val pageUrl = webView.url ?: activeWebView?.url
+      val pageUrl = webView.url
       // Only the active loopback bridge origin may download: the cookie jar is
       // per host (127.0.0.1), so any other port would receive every backend's
       // session cookies.

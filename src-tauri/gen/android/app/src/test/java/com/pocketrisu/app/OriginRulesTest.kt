@@ -103,10 +103,7 @@ class OriginRulesTest {
     val active = "http://127.0.0.1:31000/chat/1?force_app=1"
     assertTrue(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, active))
     assertTrue(isAllowedWebMessageOrigin("http://127.0.0.1:31000/", true, active))
-    assertTrue(isAllowedWebMessageOrigin("http://localhost:31000", true, active))
     assertTrue(isAllowedWebMessageOrigin("HTTP://127.0.0.1:31000", true, active))
-    assertTrue(isAllowedWebMessageOrigin("http://LOCALHOST:31000", true, active))
-    assertTrue(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, "http://localhost:31000/"))
     assertTrue(isAllowedWebMessageOrigin("http://127.0.0.1:65535", true, "http://127.0.0.1:65535/"))
   }
 
@@ -128,13 +125,21 @@ class OriginRulesTest {
 
     // Missing active page URL fails closed, matching download-listener guard.
     assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, null))
+    assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, ""))
     assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, "   "))
 
     // HTTPS and cross-port loopback origins are rejected.
     assertFalse(isAllowedWebMessageOrigin("https://127.0.0.1:31000", true, "https://127.0.0.1:31000/"))
     assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1:31001", true, active))
+    assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, "http://127.0.0.1:31001/"))
     assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1", true, active))
     assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, "https://evil.example/"))
+
+    // "localhost" is not treated as equivalent to IPv4-only 127.0.0.1 (dual-stack [::1] risk).
+    assertFalse(isAllowedWebMessageOrigin("http://localhost:31000", true, active))
+    assertFalse(isAllowedWebMessageOrigin("http://LOCALHOST:31000", true, active))
+    assertFalse(isAllowedWebMessageOrigin("http://127.0.0.1:31000", true, "http://localhost:31000/"))
+    assertFalse(isAllowedWebMessageOrigin("http://localhost:31000", true, "http://localhost:31000/"))
 
     // Non-loopback, IPv6 loopback (bridge binds IPv4 127.0.0.1 only), and spoofed hosts.
     assertFalse(isAllowedWebMessageOrigin("http://[::1]:31000", true, "http://[::1]:31000/"))

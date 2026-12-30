@@ -5,8 +5,11 @@ import java.net.URL
 internal const val MAX_EXTERNAL_URL_LEN: Int = 4096
 
 // Android WebView's allowedOriginRules does not support port wildcards (e.g. ":*"),
-// and the loopback bridge binds a dynamic per-backend port. Use "*" here and enforce
-// main-frame + loopback http sourceOrigin + active bridge origin inside the callback.
+// and the Rust loopback bridge binds a dynamic per-backend port on IPv4 127.0.0.1 only
+// (src-tauri/src/bridge.rs). Kotlin does not hold the Rust-bound port and does not override
+// shouldOverrideUrlLoading; navigation fencing is enforced on the Rust side by Tauri's
+// WebviewWindowBuilder::on_navigation (src-tauri/src/lib.rs). Use "*" here and enforce
+// main-frame + exact http://127.0.0.1:<port> match against webView.url inside the callback.
 internal val WEB_MESSAGE_LISTENER_ALLOWED_ORIGIN_RULES: Set<String> = setOf("*")
 
 internal fun isAllowedWebMessageOrigin(
@@ -16,12 +19,14 @@ internal fun isAllowedWebMessageOrigin(
 ): Boolean {
   if (!isMainFrame) return false
   val originUrl = parseHttpUrl(sourceOrigin) ?: return false
-  if (!originUrl.protocol.equals("http", ignoreCase = true) || !isLoopbackHost(originUrl.host)) {
+  // Require IPv4 literal 127.0.0.1 (not "localhost", which can resolve to [::1] on dual-stack hosts).
+  if (!originUrl.protocol.equals("http", ignoreCase = true) || originUrl.host != "127.0.0.1") {
     return false
   }
   if (originUrl.path.isNotEmpty() && originUrl.path != "/") return false
   if (originUrl.query != null || originUrl.ref != null) return false
-  return isBridgeOrigin(sourceOrigin, activePageUrl)
+  val activeUrl = parseHttpUrl(activePageUrl) ?: return false
+  return isSameOrigin(originUrl, activeUrl)
 }
 
 internal fun isAllowedExternalUrl(raw: String?): Boolean {

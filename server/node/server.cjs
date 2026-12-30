@@ -9878,6 +9878,7 @@ app.post('/api/db/optimize', async (req, res, next) => {
     try {
         const saveDir = path.join(process.cwd(), 'save');
         const dbFilePath = path.join(saveDir, 'risuai.db');
+        const walFilePath = path.join(saveDir, 'risuai.db-wal');
 
         const result = await queueStorageOperation(async () => {
             const busy = storageBusyMessage();
@@ -9893,16 +9894,18 @@ app.post('/api/db/optimize', async (req, res, next) => {
             try { gcDeleted = gcChunks(); } catch (e) { logger.warn('[Optimize] chunk gc failed:', e?.message || e); }
             try { checkpointWal('TRUNCATE'); } catch (e) { logger.warn('[Optimize] checkpoint failed:', e?.message || e); }
 
-            // Measure DB size and verify 2.2x headroom AFTER flushing and checkpointing
-            // so a large pending write or -wal cannot bypass the space check.
+            // Measure DB + any remaining -wal size and verify 2.2x headroom AFTER
+            // flushing and checkpointing so a blocked/failed TRUNCATE cannot bypass it.
             const preDbSize = statSafe(dbFilePath)?.size ?? 0;
+            const preWalSize = statSafe(walFilePath)?.size ?? 0;
+            const preTotalSize = preDbSize + preWalSize;
             const { free } = await diskFreeStat(saveDir);
-            if (preDbSize > 0 && free != null && free < preDbSize * 2.2) {
+            if (preTotalSize > 0 && free != null && free < preTotalSize * 2.2) {
                 return {
                     status: 400,
                     body: {
                         error: 'Insufficient disk space for VACUUM',
-                        required: Math.ceil(preDbSize * 2.2),
+                        required: Math.ceil(preTotalSize * 2.2),
                         free,
                     },
                 };
