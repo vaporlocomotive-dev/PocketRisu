@@ -48,7 +48,7 @@ class DownloadFileTest {
         "http://127.0.0.1:31000/",
       )
     )
-    assertTrue(
+    assertFalse(
       isAllowedDownloadUrl(
         "http://localhost:31000/api/backup/export",
         "http://127.0.0.1:31000/?force_app=1",
@@ -66,10 +66,16 @@ class DownloadFileTest {
         "http://127.0.0.1:31000/",
       )
     )
-    assertTrue(
+    assertFalse(
       isBridgeOrigin(
         "http://localhost:31000/api/backup/export",
         "http://127.0.0.1:31000/?force_app=1",
+      )
+    )
+    assertFalse(
+      isBridgeOrigin(
+        "http://localhost:31000/api/backup/export",
+        "http://localhost:31000/",
       )
     )
     assertFalse(

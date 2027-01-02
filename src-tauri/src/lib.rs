@@ -131,8 +131,8 @@ fn is_loopback_same_port(candidate: &url::Url, allowed: &url::Url) -> bool {
         && allowed.username().is_empty()
         && allowed.password().is_none()
         && candidate.port_or_known_default() == allowed.port_or_known_default()
-        && matches!(candidate.host_str(), Some("127.0.0.1") | Some("localhost"))
-        && matches!(allowed.host_str(), Some("127.0.0.1") | Some("localhost"))
+        && candidate.host_str() == Some("127.0.0.1")
+        && allowed.host_str() == Some("127.0.0.1")
 }
 
 pub fn is_allowed_webview_navigation(url: &str, active_origin: &str, control_origin: &str) -> bool {
@@ -630,6 +630,7 @@ mod tests {
         assert!(is_allowed_download_url("blob:http://127.0.0.1:23000/4f0c", active));
         assert!(is_allowed_download_url("data:text/plain,hi", active));
         assert!(!is_allowed_download_url("https://evil.example/payload.exe", active));
+        assert!(!is_allowed_download_url("http://localhost:23000/api/backup/export", active));
         assert!(!is_allowed_download_url("http://127.0.0.1:23001/x", active));
         assert!(!is_allowed_download_url("blob:https://evil.example/1", active));
     }
@@ -734,7 +735,7 @@ mod tests {
         assert!(is_allowed_webview_navigation("about:blank", active, control));
         assert!(is_allowed_webview_navigation("about:srcdoc", active, control));
         assert!(is_allowed_webview_navigation("http://127.0.0.1:18500/", active, control));
-        assert!(is_allowed_webview_navigation("http://localhost:18500/?force_app=1", active, control));
+        assert!(!is_allowed_webview_navigation("http://localhost:18500/?force_app=1", active, control));
         assert!(is_allowed_webview_navigation("http://127.0.0.1:49200/__desktop/setup", active, control));
         assert!(!is_allowed_webview_navigation("http://127.0.0.1:49200/__desktop/api/status", active, control));
         assert!(!is_allowed_webview_navigation("http://127.0.0.1:18501/", active, control));
@@ -764,9 +765,7 @@ mod tests {
 
         for allowed in [
             "http://127.0.0.1:41000/__desktop/setup",
-            "http://localhost:41000/__desktop/setup",
             "http://127.0.0.1:31001/?force_app=1",
-            "http://localhost:31001/chat/123",
             "about:blank",
             "about:srcdoc",
             "blob:http://127.0.0.1:31001/550e8400-e29b-41d4-a716-446655440000",
@@ -781,6 +780,8 @@ mod tests {
             "https://example.com/",
             "http://192.168.1.25:6001/",
             "http://127.0.0.1:31002/",
+            "http://localhost:41000/__desktop/setup",
+            "http://localhost:31001/chat/123",
             "http://127.0.0.1:6001/",
             "https://127.0.0.1:31001/",
             "http://user:pass@127.0.0.1:31001/",

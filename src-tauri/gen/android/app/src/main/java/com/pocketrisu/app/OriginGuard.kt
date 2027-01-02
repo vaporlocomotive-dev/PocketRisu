@@ -87,24 +87,17 @@ internal fun isSameOrigin(a: URL, b: URL): Boolean {
     effectivePort(a) == effectivePort(b)
 }
 
-internal fun isLoopbackHost(host: String?): Boolean {
-  return host.equals("127.0.0.1", ignoreCase = true) ||
-    host.equals("localhost", ignoreCase = true)
-}
-
 internal fun isAllowedDownloadUrl(downloadUrl: String?, activePageUrl: String?): Boolean {
   val dl = parseHttpUrl(downloadUrl) ?: return false
   val active = parseHttpUrl(activePageUrl) ?: return false
-  if (isSameOrigin(dl, active)) return true
-  return dl.protocol.equals(active.protocol, ignoreCase = true) &&
-    isLoopbackHost(dl.host) &&
-    isLoopbackHost(active.host) &&
-    effectivePort(dl) == effectivePort(active)
+  return isSameOrigin(dl, active)
 }
 
 internal fun isBridgeOrigin(target: String?, pageUrl: String?): Boolean {
   val parsed = parseHttpUrl(target) ?: return false
+  val active = parseHttpUrl(pageUrl) ?: return false
+  // Require IPv4 literal 127.0.0.1 (not "localhost", which can resolve to [::1] on dual-stack hosts).
   return parsed.protocol.equals("http", ignoreCase = true) &&
-    isLoopbackHost(parsed.host) &&
-    isAllowedDownloadUrl(target, pageUrl)
+    parsed.host == "127.0.0.1" &&
+    isSameOrigin(parsed, active)
 }
